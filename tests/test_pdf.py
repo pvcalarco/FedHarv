@@ -2,6 +2,7 @@ import fedharv.pdf as pdf_module
 from fedharv.pdf import (
     PDFDownloader,
     apply_publisher_heuristics,
+    detect_department_from_pdf,
     download_file_stream,
     fetch_html_meta_pdf_link,
 )
@@ -290,3 +291,94 @@ def test_host_circuit_breaker_trips_after_consecutive_connect_timeouts(tmp_path)
     # Should trip after 3 consecutive connect timeouts and skip items 3 and 4
     assert session.calls == 3
     assert downloader.is_host_tripped("https://jtl.uwindsor.ca/index.php/jtl/article/view/999") is True
+
+
+def _write_minimal_text_pdf(path, pages_lines):
+    """Build a minimal valid multi-page PDF with Helvetica text readable by pypdf."""
+    objects = []
+    # 1: Catalog, 2: Pages, 3: Font, then pairs of (Page, Content)
+    num_pages = len(pages_lines)
+    page_ids = [4 + 2 * i for i in range(num_pages)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects.append("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    objects.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {num_pages} >>\nendobj\n")
+    objects.append("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    for i, lines in enumerate(pages_lines):
+        page_id = 4 + 2 * i
+        content_id = page_id + 1
+        stream_cmds = ["BT", "/F1 11 Tf", "50 750 Td", "14 TL"]
+        for line in lines:
+            escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream_cmds.append(f"({escaped}) Tj T*")
+        stream_cmds.append("ET")
+        stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+        objects.append(
+            f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>\nendobj\n"
+        )
+        objects.append(
+            f"{content_id} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n"
+            + stream_bytes.decode("latin-1")
+            + "\nendstream\nendobj\n"
+        )
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj.encode("latin-1"))
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1"))
+    path.write_bytes(bytes(out))
+
+
+def test_detect_department_from_pdf_extracts_anchored_affiliation_and_ignores_body(tmp_path):
+    pdf_path = tmp_path / "sample.pdf"
+    _write_minimal_text_pdf(
+        pdf_path,
+        [
+            [
+                "A Federated Learning Paper",
+                "1. Department of Chemistry, University of Toronto, Toronto, ON",
+                "2. School of Computer Science, University of Windsor, Windsor, ON, Canada",
+                "Abstract",
+                "This paper discusses law and business policy implications.",
+            ]
+        ],
+    )
+    unit_map = {
+        "chemistry": "Faculty_of_Science_Chemistry_Biochemistry",
+        "computer science": "School_of_Computer_Science",
+        "law": "Faculty_of_Law",
+        "business": "Odette_School_of_Business",
+    }
+    dept, snippets = detect_department_from_pdf(str(pdf_path), unit_map, "University of Windsor")
+    assert dept == "School_of_Computer_Science"
+    assert snippets and "School of Computer Science" in snippets[0]
+
+
+def test_detect_department_from_pdf_checks_back_page_author_bio(tmp_path):
+    pdf_path = tmp_path / "ieee_style.pdf"
+    _write_minimal_text_pdf(
+        pdf_path,
+        [
+            ["Title on Page 1", "Jane Doe, Member, IEEE", "Abstract: Battery modeling."],
+            ["Page 2 body text about physics and chemistry."],
+            ["Page 3 body text."],
+            [
+                "Author Biographies",
+                "Jane Doe is with the Department of Electrical and Computer Engineering, University of Windsor, Canada.",
+            ],
+        ],
+    )
+    unit_map = {
+        "electrical": "Faculty_of_Engineering_Electrical_Computer",
+        "physics": "Faculty_of_Science_Physics",
+        "chemistry": "Faculty_of_Science_Chemistry_Biochemistry",
+    }
+    dept, _snippets = detect_department_from_pdf(str(pdf_path), unit_map, "University of Windsor")
+    assert dept == "Faculty_of_Engineering_Electrical_Computer"

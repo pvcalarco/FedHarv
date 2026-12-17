@@ -177,3 +177,65 @@ def test_generate_summary_serializes_nested_counters_to_json(tmp_path):
     assert summary["dept_publisher_breakdown"] == {"Faculty_of_Law": {"Springer": 2}}
     assert summary["unique_authors"] == 1
     assert (out_dir / harvester.config.AUTHOR_REGISTRY_FILE).exists()
+
+
+def test_finalize_item_reroutes_generic_dept_using_pdf_affiliation(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.ini"
+    out_dir = tmp_path / "output"
+    cache_dir = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+[General]
+Email = test@example.org
+OutputDir = {out_dir.as_posix()}
+CacheDir = {cache_dir.as_posix()}
+
+[Search]
+Affiliation = University of Windsor
+StrictAffiliationMatch = yes
+StartDate = 2026-01-01
+EndDate = 2026-01-31
+
+[Mappings]
+nursing = Faculty_of_Nursing
+""".strip(),
+        encoding="utf-8",
+    )
+    harvester = HarvesterEngine(config_path=str(cfg_path))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    temp_pdf = out_dir / "temp_0.pdf"
+    temp_pdf.write_bytes(b"%PDF-1.4 dummy")
+
+    monkeypatch.setattr(
+        core_module,
+        "detect_department_from_pdf",
+        lambda *_a, **_kw: ("Faculty_of_Nursing", ["Faculty of Nursing, University of Windsor"]),
+    )
+
+    harvester.metadata_exporter.open_handles()
+    try:
+        task = {
+            "idx": 0,
+            "item": {"doi": "10.1000/nurs", "title": "Palliative Care Study", "source": "openalex", "oa_status": "Gold"},
+            "landing_url": None,
+            "temp_pdf": str(temp_pdf),
+            "dest_pdf": str(out_dir / "Items_With_PDF" / "University_of_Windsor" / "item_000" / "article.pdf"),
+            "item_dir": str(out_dir / "Items_With_PDF" / "University_of_Windsor" / "item_000"),
+            "target_folder": "Items_With_PDF",
+            "is_green_with_pdf": False,
+            "dept": "University_of_Windsor",
+            "pub_name": "TestPub",
+            "md": [{"schema": "dc", "element": "title", "qualifier": None, "value": "Palliative Care Study"}],
+            "enrich": {},
+            "doctype": "Article",
+        }
+        harvester.finalize_item(task, pdf_success=True, source="OpenAlex")
+    finally:
+        harvester.metadata_exporter.close_handles()
+
+    rerouted_pdf = out_dir / "Items_With_PDF" / "Faculty_of_Nursing" / "item_000" / "article.pdf"
+    assert rerouted_pdf.exists()
+    assert harvester.STATS["dept_resolved_from_pdf"] == 1
+    assert harvester.STATS["dept_breakdown"]["Faculty_of_Nursing"]["Gold"] == 1
+    assert "University_of_Windsor" not in harvester.STATS["dept_breakdown"]

@@ -12,7 +12,12 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from .config import DOI_PDF_PATTERNS, DOMAIN_URL_TRANSFORMS
-from .utils import encode_doi_for_url, is_safe_http_url
+from .utils import (
+    determine_primary_department,
+    encode_doi_for_url,
+    is_safe_http_url,
+    sanitize_filename,
+)
 
 MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MB cap per downloaded PDF
 DOWNLOAD_CHUNK_SIZE = 65536
@@ -36,6 +41,111 @@ _ISSUE_SPECIFIC_URL_RE = re.compile(
 
 # Match OJS galley viewer URLs: .../article/view/<article_id>/<galley_id>
 _OJS_ARTICLE_VIEW_GALLEY_RE = re.compile(r"/article/view/([^/?#]+/[^/?#]+)")
+
+_PDF_AFFIL_BEFORE_BREAK_RE = re.compile(
+    r"(?:\n\s*\n|;|\||\u2022|\n\s*(?:\d{1,2}[.)]?|[a-z][.)]|[*†‡§¶])\s+)"
+)
+_PDF_AFFIL_AFTER_BREAK_RE = re.compile(
+    r"(?:\n\s*\n|;|\||\u2022|\n\s*(?:\d{1,2}[.)]?|[a-z][.)]|[*†‡§¶])\s+|\n\s*(?:abstract|keywords?|key\s+words?|introduction|1\.\s+introduction|correspondence|\*author)\b)",
+    re.IGNORECASE,
+)
+_PYPDF_MISSING_LOGGED = False
+
+
+def _build_target_institution_regex(target_affil):
+    tokens = re.findall(r"[A-Za-z0-9]+", target_affil or "")
+    if not tokens:
+        return None
+    pattern = r"\b" + r"[\s,.-]+".join(re.escape(tok) for tok in tokens) + r"\b"
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def extract_pdf_target_affiliations(pdf_path, target_affil, max_front_pages=2, max_back_pages=2):
+    """
+    Extract tight affiliation snippets anchored around target_affil from the front and back
+    pages of a PDF (where author affiliations and bios appear), avoiding body text matches.
+    """
+    global _PYPDF_MISSING_LOGGED
+    if not pdf_path or not os.path.isfile(pdf_path):
+        return []
+
+    target_re = _build_target_institution_regex(target_affil)
+    if target_re is None:
+        return []
+
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        if not _PYPDF_MISSING_LOGGED:
+            _PYPDF_MISSING_LOGGED = True
+            logging.warning("pypdf is not installed; skipping PDF-based departmental affiliation extraction.")
+        return []
+
+    snippets = []
+    seen = set()
+    try:
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        reader = PdfReader(pdf_path)
+        num_pages = len(reader.pages)
+        if num_pages == 0:
+            return []
+
+        page_indices = list(range(min(max_front_pages, num_pages)))
+        if num_pages > max_front_pages and max_back_pages > 0:
+            for idx in range(max(max_front_pages, num_pages - max_back_pages), num_pages):
+                if idx not in page_indices:
+                    page_indices.append(idx)
+
+        for page_idx in page_indices:
+            try:
+                raw_text = reader.pages[page_idx].extract_text() or ""
+            except Exception:
+                continue
+            if not raw_text:
+                continue
+
+            # Preserve line structure while collapsing weird horizontal whitespace.
+            text = re.sub(r"\r\n?", "\n", raw_text)
+            text = re.sub(r"[ \t]+", " ", text)
+
+            for match in target_re.finditer(text):
+                start, end = match.span()
+                before = text[max(0, start - 220):start]
+                after = text[end:min(len(text), end + 120)]
+
+                # Trim before-window at the nearest affiliation delimiter before the match.
+                before_breaks = list(_PDF_AFFIL_BEFORE_BREAK_RE.finditer(before))
+                if before_breaks:
+                    before = before[before_breaks[-1].end():]
+
+                # Trim after-window at the nearest affiliation delimiter after the match.
+                after_break = _PDF_AFFIL_AFTER_BREAK_RE.search(after)
+                if after_break:
+                    after = after[:after_break.start()]
+
+                snippet = " ".join((before + match.group(0) + after).split()).strip(" ,;-*")
+                if snippet and snippet not in seen:
+                    seen.add(snippet)
+                    snippets.append(snippet)
+    except Exception as exc:
+        logging.debug(f"extract_pdf_target_affiliations failed for {pdf_path}: {exc}")
+
+    return snippets
+
+
+def detect_department_from_pdf(pdf_path, unit_map, target_affil, sorted_keys=None):
+    """
+    Inspect a downloaded PDF for target-institution author affiliations and map them to
+    a department folder via unit_map. Returns (dept_or_None, extracted_snippets).
+    """
+    snippets = extract_pdf_target_affiliations(pdf_path, target_affil)
+    if not snippets:
+        return None, []
+    fallback_dept = sanitize_filename(target_affil)
+    resolved = determine_primary_department(snippets, unit_map, target_affil, sorted_keys=sorted_keys)
+    if resolved and resolved != fallback_dept:
+        return resolved, snippets
+    return None, snippets
 
 _ACTIVE_HOST_TRACKER = contextvars.ContextVar("_ACTIVE_HOST_TRACKER", default=None)
 

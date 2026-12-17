@@ -18,17 +18,20 @@ if __package__ in (None, ""):
 from .api import APIClient, check_dspace_duplicate, parse_crossref_message
 from .config import ConfigManager
 from .export import MetadataExporter, generate_import_scripts, map_to_dublin_core, write_saf
-from .pdf import PDFDownloader, resolve_url
+from .pdf import PDFDownloader, detect_department_from_pdf, resolve_url
 from .utils import (
     affiliation_matches_target,
+    clean_text,
     deep_get,
     determine_primary_department,
     ensure_list_of_dicts,
     extract_all_affiliations,
+    extract_target_affiliations,
     normalize_doi,
     normalize_license_uri,
     normalize_oa_status,
     normalize_string,
+    sanitize_filename,
 )
 
 
@@ -159,6 +162,7 @@ class HarvesterEngine:
             "pdf_success": 0,
             "pdf_fail": 0,
             "pdf_skipped_existing": 0,
+            "dept_resolved_from_pdf": 0,
             "enriched_crossref": 0,
             "enriched_fundref": 0,
             "enriched_datacite": 0,
@@ -508,14 +512,11 @@ class HarvesterEngine:
             }
 
             paper_orcids = self._register_authors_and_orcids(item, cr)
+            target_affs = extract_target_affiliations(item, cr, self.config.TARGET_AFFIL)
             dept = determine_primary_department(
-                all_affs, self.config.UNIT_MAP, self.config.TARGET_AFFIL, sorted_keys=self._sorted_unit_keys
+                target_affs, self.config.UNIT_MAP, self.config.TARGET_AFFIL, sorted_keys=self._sorted_unit_keys
             )
             pub_name = enrich.get("publisher") or item.get("publisher") or "Unknown"
-
-            with self.locks["stats"]:
-                self.STATS["dept_breakdown"][dept][item.get("oa_status")] += 1
-                self.STATS["dept_publisher_breakdown"][dept][pub_name] += 1
 
             md = map_to_dublin_core(item, enrich, all_affs, paper_orcids)
             item_dir = os.path.join(self.config.OUTPUT_DIR, target_folder, dept, f"item_{str(idx).zfill(3)}")
@@ -533,6 +534,7 @@ class HarvesterEngine:
                 "target_folder": target_folder,
                 "is_green_with_pdf": is_green_with_pdf,
                 "dept": dept,
+                "pub_name": pub_name,
                 "md": md,
                 "enrich": enrich,
                 "doctype": doctype,
@@ -551,6 +553,7 @@ class HarvesterEngine:
         item = task["item"]
         target_folder = task["target_folder"]
         dept = task["dept"]
+        pub_name = task.get("pub_name") or task.get("enrich", {}).get("publisher") or item.get("publisher") or "Unknown"
         temp_pdf = task["temp_pdf"]
         dest_pdf = task["dest_pdf"]
         item_dir = task["item_dir"]
@@ -558,6 +561,43 @@ class HarvesterEngine:
         enrich = task["enrich"]
         doctype = task["doctype"]
         is_green_with_pdf = task.get("is_green_with_pdf", False)
+
+        # Fallback: inspect the downloaded PDF for target-institution departmental affiliation
+        default_dept = sanitize_filename(self.config.TARGET_AFFIL)
+        if pdf_success and dept == default_dept:
+            pdf_to_inspect = (
+                temp_pdf if (temp_pdf and os.path.exists(temp_pdf))
+                else (dest_pdf if (dest_pdf and os.path.exists(dest_pdf)) else None)
+            )
+            if pdf_to_inspect:
+                pdf_dept, pdf_affs = detect_department_from_pdf(
+                    pdf_to_inspect,
+                    self.config.UNIT_MAP,
+                    self.config.TARGET_AFFIL,
+                    sorted_keys=self._sorted_unit_keys,
+                )
+                if pdf_dept:
+                    logging.info(f"[{idx}] Resolved department from PDF: {dept} -> {pdf_dept}")
+                    old_dest_pdf = dest_pdf
+                    dept = pdf_dept
+                    item_dir = os.path.join(self.config.OUTPUT_DIR, target_folder, dept, f"item_{str(idx).zfill(3)}")
+                    dest_pdf = os.path.join(item_dir, "article.pdf")
+                    if (not temp_pdf or not os.path.exists(temp_pdf)) and old_dest_pdf and os.path.exists(old_dest_pdf):
+                        temp_pdf = old_dest_pdf
+                    existing_orgs = {
+                        f["value"] for f in md if f.get("schema") == "organization" and f.get("element") == "legalName"
+                    }
+                    for aff_text in pdf_affs:
+                        cleaned_aff = clean_text(aff_text)
+                        if cleaned_aff and cleaned_aff not in existing_orgs:
+                            md.append({"schema": "organization", "element": "legalName", "qualifier": None, "value": cleaned_aff})
+                            existing_orgs.add(cleaned_aff)
+                    with self.locks["stats"]:
+                        self.STATS["dept_resolved_from_pdf"] += 1
+
+        with self.locks["stats"]:
+            self.STATS["dept_breakdown"][dept][item.get("oa_status")] += 1
+            self.STATS["dept_publisher_breakdown"][dept][pub_name] += 1
 
         os.makedirs(item_dir, exist_ok=True)
 

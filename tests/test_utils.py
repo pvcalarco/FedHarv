@@ -7,8 +7,10 @@ from fedharv.utils import (
     affiliation_matches_target,
     clean_text,
     deep_get,
+    determine_primary_department,
     encode_doi_for_url,
     ensure_list_of_dicts,
+    extract_target_affiliations,
     load_from_cache,
     normalize_doctype,
     normalize_oa_status,
@@ -130,3 +132,64 @@ EndDate = 2026-01-31
     )
     cfg = ConfigManager(str(cfg_path))
     assert Path(cfg.OUTPUT_DIR) == tmp_path / "Output-2026"
+
+
+def test_determine_primary_department_uses_word_boundaries_and_math_stem():
+    unit_map = {
+        "law": "Faculty_of_Law",
+        "environment": "School_of_the_Environment",
+        "civil": "Faculty_of_Engineering_Civil_Environmental",
+        "math": "Faculty_of_Science_Mathematics_Statistics",
+    }
+    # 'Lawrence' must NOT match 'law'
+    assert (
+        determine_primary_department(
+            ["Lawrence Technological University", "University of Windsor"], unit_map, "University of Windsor"
+        )
+        == "University_of_Windsor"
+    )
+    # 'Environmental' must NOT steal 'Civil and Environmental Engineering'
+    assert (
+        determine_primary_department(
+            ["Department of Civil and Environmental Engineering, University of Windsor"],
+            unit_map,
+            "University of Windsor",
+        )
+        == "Faculty_of_Engineering_Civil_Environmental"
+    )
+    # 'math' stem still matches 'Mathematics'
+    assert (
+        determine_primary_department(
+            ["Department of Mathematics and Statistics, University of Windsor"],
+            unit_map,
+            "University of Windsor",
+        )
+        == "Faculty_of_Science_Mathematics_Statistics"
+    )
+
+
+def test_extract_target_affiliations_excludes_external_coauthors():
+    item = {
+        "source": "openalex",
+        "raw": {
+            "authorships": [
+                {
+                    "institutions": [{"display_name": "University of Toronto"}],
+                    "raw_affiliation_strings": ["Department of Chemistry, University of Toronto"],
+                },
+                {
+                    "institutions": [{"display_name": "University of Windsor"}],
+                    "raw_affiliation_strings": ["Faculty of Nursing, University of Windsor, Windsor, ON"],
+                },
+            ]
+        },
+    }
+    cr = {
+        "affiliations": [
+            "Department of Physics, McGill University",
+            "Faculty of Nursing, University of Windsor",
+        ]
+    }
+    target_affs = extract_target_affiliations(item, cr, "University of Windsor")
+    assert all("Windsor" in a for a in target_affs)
+    assert not any("Chemistry" in a or "Physics" in a for a in target_affs)

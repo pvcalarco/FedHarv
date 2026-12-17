@@ -12,6 +12,7 @@ requires-python = ">=3.9"
 authors = [{ name = "Pascal V. Calarco", email = "pcalarco@uwindsor.ca" }]
 dependencies = [
     "playwright>=1.54.0",
+    "pypdf>=4.0.0",
     "python-dotenv>=1.0.1",
     "requests>=2.32.0",
 ]

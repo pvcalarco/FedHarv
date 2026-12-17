@@ -310,16 +310,27 @@ def affiliation_matches_target(all_affiliations, target_affil):
     return False
 
 
+@functools.lru_cache(maxsize=512)
+def _compile_unit_key_regex(key):
+    """Compile a word-boundary matcher for a [Mappings] key (avoiding e.g. 'law' in 'Lawrence')."""
+    if key == "math":
+        return re.compile(r"(?<!\w)math(?:ematics|ematical)?(?!\w)", re.IGNORECASE)
+    escaped = re.escape(key)
+    if key.endswith("s"):
+        return re.compile(rf"(?<!\w){escaped}(?!\w)", re.IGNORECASE)
+    return re.compile(rf"(?<!\w){escaped}s?(?!\w)", re.IGNORECASE)
+
+
 def determine_primary_department(all_affiliations, unit_map, target_affil, sorted_keys=None):
     target_clean = normalize_string(target_affil)
     found_folders = set()
     keys = sorted_keys if sorted_keys is not None else sorted(unit_map.keys(), key=len, reverse=True)
     for aff in all_affiliations:
-        if normalize_string(aff) == target_clean:
+        if not aff or normalize_string(aff) == target_clean:
             continue
         aff_clean = aff.lower()
         for key in keys:
-            if key in aff_clean:
+            if _compile_unit_key_regex(key).search(aff_clean):
                 found_folders.add(sanitize_filename(unit_map[key]))
                 break
     if len(found_folders) > 1:
@@ -327,6 +338,43 @@ def determine_primary_department(all_affiliations, unit_map, target_affil, sorte
     if len(found_folders) == 1:
         return next(iter(found_folders))
     return sanitize_filename(target_affil)
+
+
+def extract_target_affiliations(item, crossref_data, target_affil):
+    """Extract only affiliation strings belonging to authors at target_affil."""
+    target_affs = []
+    seen = set()
+
+    def _add(text):
+        cleaned = text.strip() if isinstance(text, str) else ""
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            target_affs.append(cleaned)
+
+    if item.get("source") == "openalex":
+        for ship in ensure_list_of_dicts(deep_get(item, ["raw", "authorships"])):
+            insts = ensure_list_of_dicts(ship.get("institutions"))
+            inst_names = [inst["display_name"] for inst in insts if inst.get("display_name")]
+            raw_affs = [s.strip() for s in (ship.get("raw_affiliation_strings") or []) if isinstance(s, str) and s.strip()]
+            raw_single = ship.get("raw_affiliation_string")
+            if isinstance(raw_single, str) and raw_single.strip() and raw_single.strip() not in raw_affs:
+                raw_affs.append(raw_single.strip())
+
+            matched_raw = [r for r in raw_affs if affiliation_matches_target([r], target_affil)]
+            if matched_raw:
+                for r in matched_raw:
+                    _add(r)
+            elif len(inst_names) == 1 and affiliation_matches_target(inst_names, target_affil):
+                # Sole institution is the target; keep raw strings even if they omitted the university name.
+                for r in raw_affs:
+                    _add(r)
+
+    if crossref_data:
+        for aff in (crossref_data.get("affiliations") or []):
+            if affiliation_matches_target([aff], target_affil):
+                _add(aff)
+
+    return target_affs
 
 
 def extract_all_affiliations(item, crossref_data):
