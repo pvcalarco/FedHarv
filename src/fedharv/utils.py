@@ -11,7 +11,8 @@ import threading
 from collections import OrderedDict
 from urllib.parse import quote, urlparse
 
-from .config import DOCTYPE_MAPPINGS, LICENSE_URI_MAPPINGS, OA_STATUS_MAPPINGS
+from .coar_access_rights import resolve_license_uri
+from .config import DOCTYPE_MAPPINGS, LICENSE_URI_MAPPINGS, OA_STATUS_MAPPINGS, UN_SDG_TITLES
 
 cache_lock = threading.Lock()
 MEMORY_CACHE_MAX_SIZE = 10000
@@ -158,6 +159,125 @@ def is_safe_http_url(url):
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
+def is_doi_resolver_url(url):
+    """Return True when url points to a doi.org / dx.doi.org handle resolver."""
+    if not is_safe_http_url(url):
+        return False
+    host = (urlparse(url.strip()).netloc or "").lower().split(":", 1)[0]
+    return host == "doi.org" or host.endswith(".doi.org")
+
+
+def resolve_vor_links(item, cr_data=None, upw_data=None):
+    """
+    Resolve Version of Record (VoR) links across OpenAlex, CrossRef, and Unpaywall.
+
+    Returns a dict with:
+      - has_vor: True when the work represents a published Version of Record with a
+        resolvable DOI URI or publisher landing-page URL (rejecting unpublished
+        preprints / submitted manuscripts that lack any published location).
+      - doi_uri: Canonical 'https://doi.org/<doi>' URL if a DOI exists, else None.
+      - publisher_vor_url: Direct non-doi.org publisher landing-page URL when available,
+        else None.
+      - best_vor_url: publisher_vor_url or doi_uri when has_vor is True, else None.
+    """
+    item = item or {}
+    cr_data = cr_data or {}
+    upw_data = upw_data or {}
+
+    raw_oa = (
+        item.get("raw")
+        if item.get("source") == "openalex" and isinstance(item.get("raw"), dict)
+        else (item.get("openalex_raw") if isinstance(item.get("openalex_raw"), dict) else {})
+    ) or {}
+
+    doi_value = item.get("doi")
+    if not doi_value:
+        if item.get("source") == "openalex":
+            doi_value = raw_oa.get("doi")
+        elif item.get("source") == "crossref" and isinstance(item.get("raw"), dict):
+            doi_value = item["raw"].get("DOI")
+    doi_value = normalize_doi(doi_value)
+    doi_uri = f"https://doi.org/{doi_value}" if doi_value else None
+
+    candidates = []
+    has_published_location = False
+
+    def _add_candidate(url):
+        if isinstance(url, str):
+            cleaned = url.strip()
+            if is_safe_http_url(cleaned) and cleaned not in candidates:
+                candidates.append(cleaned)
+
+    # 1. OpenAlex primary_location and locations[]
+    primary_loc = raw_oa.get("primary_location") if isinstance(raw_oa.get("primary_location"), dict) else {}
+    primary_ver = (primary_loc.get("version") or "").strip()
+    primary_source_type = (deep_get(primary_loc, ["source", "type"]) or "").strip().lower()
+    if primary_ver == "publishedVersion":
+        has_published_location = True
+        _add_candidate(primary_loc.get("landing_page_url"))
+
+    for loc in ensure_list_of_dicts(raw_oa.get("locations")):
+        if (loc.get("version") or "").strip() == "publishedVersion":
+            has_published_location = True
+            _add_candidate(loc.get("landing_page_url"))
+
+    if primary_ver not in ("submittedVersion", "acceptedVersion") and primary_source_type != "repository":
+        _add_candidate(primary_loc.get("landing_page_url"))
+
+    # 2. Explicit item landing_page_url / vor_url (when not an unpublished preprint)
+    raw_type = (item.get("raw_type") or raw_oa.get("type") or "").strip().lower()
+    cr_type = (cr_data.get("raw_type") or "").strip().lower()
+    if raw_type not in ("preprint", "posted-content"):
+        _add_candidate(item.get("vor_url"))
+        if primary_ver not in ("submittedVersion", "acceptedVersion") and primary_source_type != "repository":
+            _add_candidate(item.get("landing_page_url"))
+
+    # 3. CrossRef primary resource resolution URL
+    if cr_type != "posted-content":
+        cr_vor = cr_data.get("vor_url") or deep_get(cr_data, ["raw_message", "resource", "primary", "URL"])
+        if cr_vor:
+            if cr_type:
+                has_published_location = True
+            _add_candidate(cr_vor)
+
+    # 4. Unpaywall publisher-hosted locations
+    best_upw = upw_data.get("best_oa_location") if isinstance(upw_data.get("best_oa_location"), dict) else {}
+    for upw_loc in [best_upw] + ensure_list_of_dicts(upw_data.get("oa_locations")):
+        if not upw_loc:
+            continue
+        if upw_loc.get("host_type") == "publisher" or upw_loc.get("version") == "publishedVersion":
+            has_published_location = True
+            _add_candidate(upw_loc.get("url_for_landing_page"))
+
+    is_unpublished_only = (
+        not has_published_location
+        and (
+            raw_type in ("preprint", "posted-content")
+            or primary_ver in ("submittedVersion", "acceptedVersion")
+        )
+    )
+
+    direct_publisher_urls = [u for u in candidates if not is_doi_resolver_url(u)]
+    publisher_vor_url = direct_publisher_urls[0] if (direct_publisher_urls and not is_unpublished_only) else None
+
+    if not doi_uri and not publisher_vor_url and not is_unpublished_only:
+        # Fallback if a DOI resolver URL was present in landing_page_url even though item['doi'] was empty
+        resolver_urls = [u for u in candidates if is_doi_resolver_url(u)]
+        if resolver_urls:
+            extracted_doi = normalize_doi(resolver_urls[0])
+            if extracted_doi:
+                doi_uri = f"https://doi.org/{extracted_doi}"
+
+    has_vor = (not is_unpublished_only) and bool(doi_uri or publisher_vor_url)
+    best_vor_url = (publisher_vor_url or doi_uri) if has_vor else None
+    return {
+        "has_vor": has_vor,
+        "doi_uri": doi_uri,
+        "publisher_vor_url": publisher_vor_url,
+        "best_vor_url": best_vor_url,
+    }
+
+
 def normalize_doi(doi):
     """Normalize a DOI string to lowercase canonical form without URL resolver prefixes."""
     if not doi:
@@ -286,8 +406,11 @@ def normalize_oa_status(raw_status, doi=None):
 def normalize_license_uri(license_raw):
     if not license_raw:
         return None
-    if "creativecommons.org" in license_raw:
-        return license_raw
+    resolved = resolve_license_uri(license_raw)
+    if resolved:
+        return resolved
+    if "creativecommons.org" in str(license_raw):
+        return str(license_raw).strip()
     return normalize_value(
         license_raw,
         LICENSE_URI_MAPPINGS,
@@ -295,6 +418,162 @@ def normalize_license_uri(license_raw):
         preprocess_func=lambda x: x.lower().strip(),
         sorted_keys=_SORTED_LICENSE_KEYS,
     )
+
+
+_OPENALEX_AUTHOR_ID_RE = re.compile(
+    r"^(?:https?://(?:www\.)?openalex\.org/(?:authors/)?)?(A\d+)/?$",
+    re.IGNORECASE,
+)
+_OPENALEX_WORK_ID_RE = re.compile(
+    r"^(?:https?://(?:www\.)?openalex\.org/(?:works/)?)?(W\d+)/?$",
+    re.IGNORECASE,
+)
+_SDG_ID_NUM_RE = re.compile(r"/(?:sdgs?)/(\d{1,2})/?$", re.IGNORECASE)
+_SDG_LABEL_NUM_RE = re.compile(r"^(?:UN\s*)?SDG\s*(\d{1,2})\b", re.IGNORECASE)
+
+
+def clean_orcid(raw_orcid):
+    """Strip http(s)://orcid.org/ prefix and return bare ORCID identifier, or None."""
+    if not raw_orcid:
+        return None
+    cleaned = re.sub(r"^https?://(?:www\.)?orcid\.org/", "", str(raw_orcid).strip(), flags=re.IGNORECASE).strip("/")
+    return cleaned or None
+
+
+def clean_openalex_author_id(raw_id):
+    """Normalize an OpenAlex Author URI or ID ('https://openalex.org/A5023888391') to 'A5023888391'."""
+    if not raw_id:
+        return None
+    match = _OPENALEX_AUTHOR_ID_RE.match(str(raw_id).strip())
+    return match.group(1).upper() if match else None
+
+
+def clean_openalex_work_id(raw_id):
+    """Normalize an OpenAlex Work URI or ID ('https://openalex.org/W2741809807') to 'W2741809807'."""
+    if not raw_id:
+        return None
+    match = _OPENALEX_WORK_ID_RE.match(str(raw_id).strip())
+    return match.group(1).upper() if match else None
+
+
+def parse_numeric_metric(value, as_int=False):
+    """Safely parse an int or rounded float metric value, preserving 0 / 0.0 and rejecting bools/NaNs."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):  # Reject NaN / Inf
+        return None
+    if as_int:
+        int_val = int(round(num))
+        return int_val if int_val >= 0 else None
+    return round(num, 4)
+
+
+def extract_leiden_topics(raw_work):
+    """
+    Extract the most granular CWTS Leiden / OpenAlex subject categories ('topics[].display_name')
+    ordered by descending classifier score, falling back to 'primary_topic' if 'topics' is absent.
+    """
+    if not isinstance(raw_work, dict):
+        return []
+
+    raw_topics = ensure_list_of_dicts(raw_work.get("topics"))
+    if not raw_topics and isinstance(raw_work.get("primary_topic"), dict):
+        raw_topics = [raw_work["primary_topic"]]
+
+    scored = []
+    for idx, topic in enumerate(raw_topics):
+        name = (topic.get("display_name") or "").strip()
+        if not name:
+            continue
+        score = parse_numeric_metric(topic.get("score"))
+        scored.append((score if score is not None else -1.0, idx, name))
+
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    seen = set()
+    topics = []
+    for _score, _idx, name in scored:
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            topics.append(name)
+    return topics
+
+
+def extract_unsdg_badges(raw_work, min_score=0.4):
+    """
+    Extract UN Sustainable Development Goal badges from OpenAlex 'sustainable_development_goals',
+    filtering by min_score and formatting consistently as 'SDG <N>: <Canonical Goal Title>'.
+    """
+    if not isinstance(raw_work, dict):
+        return []
+
+    raw_sdgs = ensure_list_of_dicts(raw_work.get("sustainable_development_goals"))
+    scored = []
+    for idx, sdg in enumerate(raw_sdgs):
+        score = parse_numeric_metric(sdg.get("score"))
+        if score is not None and score < min_score:
+            continue
+
+        goal_num = None
+        sdg_id = str(sdg.get("id") or "").strip()
+        id_match = _SDG_ID_NUM_RE.search(sdg_id)
+        if id_match:
+            goal_num = int(id_match.group(1))
+
+        display_name = (sdg.get("display_name") or "").strip()
+        if goal_num is None and display_name:
+            lbl_match = _SDG_LABEL_NUM_RE.match(display_name)
+            if lbl_match:
+                goal_num = int(lbl_match.group(1))
+
+        if goal_num in UN_SDG_TITLES:
+            badge = f"SDG {goal_num}: {UN_SDG_TITLES[goal_num]}"
+        elif goal_num is not None and display_name:
+            badge = f"SDG {goal_num}: {display_name}"
+        elif display_name:
+            badge = display_name
+        else:
+            continue
+
+        scored.append((score if score is not None else 1.0, idx, badge))
+
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    seen = set()
+    badges = []
+    for _score, _idx, badge in scored:
+        key = badge.lower()
+        if key not in seen:
+            seen.add(key)
+            badges.append(badge)
+    return badges
+
+
+def extract_openalex_work_details(raw_work, sdg_min_score=0.4):
+    """Extract OpenAlex work PID, raw type/OA status, FWCI, citation count, Leiden topics, and UNSDGs."""
+    if not isinstance(raw_work, dict) or not raw_work:
+        return {
+            "openalex_id": None,
+            "raw_type": None,
+            "raw_oa_status": None,
+            "fwci": None,
+            "cited_by_count": None,
+            "leiden_topics": [],
+            "unsdgs": [],
+        }
+
+    return {
+        "openalex_id": clean_openalex_work_id(raw_work.get("id")),
+        "raw_type": raw_work.get("type"),
+        "raw_oa_status": deep_get(raw_work, ["open_access", "oa_status"]),
+        "fwci": parse_numeric_metric(raw_work.get("fwci"), as_int=False),
+        "cited_by_count": parse_numeric_metric(raw_work.get("cited_by_count"), as_int=True),
+        "leiden_topics": extract_leiden_topics(raw_work),
+        "unsdgs": extract_unsdg_badges(raw_work, min_score=sdg_min_score),
+    }
 
 
 def affiliation_matches_target(all_affiliations, target_affil):

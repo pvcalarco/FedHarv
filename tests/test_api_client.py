@@ -5,12 +5,13 @@ from fedharv.api import APIClient
 
 
 class DummyConfig:
-    def __init__(self, cache_dir, openalex_key=""):
+    def __init__(self, cache_dir, openalex_key="", include_closed=True):
         self.CACHE_DIR = str(cache_dir)
         self.EMAIL_CONTACT = "test@example.org"
         self.CROSSREF_TOKEN = ""
         self.SCOPUS_KEY = ""
         self.OPENALEX_KEY = openalex_key
+        self.INCLUDE_CLOSED_ACCESS = include_closed
 
 
 class FakeResponse:
@@ -158,6 +159,81 @@ def test_harvest_openalex_passes_api_key_when_configured(tmp_path, monkeypatch):
     assert works_filters
     assert "conference-paper" in works_filters[0]
     assert "proceedings-article" not in works_filters[0]
+    assert "is_oa:true" not in works_filters[0]
+
+    oa_only_client = APIClient(DummyConfig(tmp_path / "cache2", include_closed=False))
+    oa_only_params = []
+    monkeypatch.setattr(
+        oa_only_client.SESSION,
+        "get",
+        lambda url, params=None, **_kw: (oa_only_params.append((url, dict(params or {}))) or FakeResponse(200, payload={"results": [], "meta": {}})),
+    )
+    oa_only_client.harvest_openalex("2026-01-01", "2026-01-31", "Example University")
+    oa_only_filters = [p["filter"] for url, p in oa_only_params if "works" in url]
+    assert "is_oa:true" in oa_only_filters[0]
+
+
+def test_harvest_openalex_extracts_author_pids_metrics_leiden_topics_and_unsdgs(tmp_path, monkeypatch):
+    client = _new_client(tmp_path)
+    work_payload = {
+        "results": [
+            {
+                "id": "https://openalex.org/W4200000001",
+                "doi": "https://doi.org/10.1000/oa-rich",
+                "display_name": "Clean Energy Microgrids",
+                "publication_date": "2026-04-15",
+                "type": "review",
+                "open_access": {"oa_status": "gold"},
+                "primary_location": {
+                    "source": {"display_name": "Energy Reviews", "host_organization_name": "OpenPub", "issn_l": "1111-2222"}
+                },
+                "best_oa_location": {"pdf_url": "https://example.org/microgrids.pdf", "license": "cc-by"},
+                "biblio": {"volume": "10", "issue": "2", "first_page": "e100", "last_page": "e100"},
+                "fwci": 2.34567,
+                "cited_by_count": 19,
+                "authorships": [
+                    {
+                        "author": {
+                            "id": "https://openalex.org/A5023888391",
+                            "display_name": "Jane Doe",
+                            "orcid": "https://orcid.org/0000-0001-2345-6789",
+                        },
+                        "institutions": [{"display_name": "Example University"}],
+                    }
+                ],
+                "topics": [
+                    {"id": "https://openalex.org/T10001", "display_name": "Microgrid Control and Optimization", "score": 0.99},
+                    {"id": "https://openalex.org/T10002", "display_name": "Distributed Solar Photovoltaics", "score": 0.81},
+                ],
+                "sustainable_development_goals": [
+                    {"id": "https://metadata.un.org/sdg/7", "display_name": "Affordable and clean energy", "score": 0.88},
+                    {"id": "https://metadata.un.org/sdg/13", "display_name": "Climate action", "score": 0.25},
+                ],
+            }
+        ],
+        "meta": {"next_cursor": None},
+    }
+
+    def _fake_get(url, **_kw):
+        if "institutions" in url:
+            return FakeResponse(200, payload={"results": [{"id": "https://openalex.org/I123", "display_name": "Example University"}]})
+        return FakeResponse(200, payload=work_payload)
+
+    monkeypatch.setattr(client.SESSION, "get", _fake_get)
+    results = client.harvest_openalex("2026-01-01", "2026-06-30", "Example University")
+
+    assert len(results) == 1
+    rec = results[0]
+    assert rec["openalex_id"] == "W4200000001"
+    assert rec["raw_type"] == "review"
+    assert rec["pages"] == "e100"
+    assert rec["fwci"] == 2.3457
+    assert rec["cited_by_count"] == 19
+    assert rec["norm_authors"] == [
+        {"name": "Jane Doe", "orcid": "0000-0001-2345-6789", "openalex_id": "A5023888391"}
+    ]
+    assert rec["leiden_topics"] == ["Microgrid Control and Optimization", "Distributed Solar Photovoltaics"]
+    assert rec["unsdgs"] == ["SDG 7: Affordable and Clean Energy"]
 
 
 def test_parse_retry_after_handles_numeric_and_http_date():

@@ -43,6 +43,8 @@ The result is a DSpace-ready output bundle with consistent metadata and import h
 
 ### 📊 **Metadata Enrichment**
 
+- **OpenAlex Bibliometrics & Classification**: Harvests OpenAlex Author IDs (`person.identifier.openalex` alongside ORCID), Field-Weighted Citation Impact (`FWCI`), citation counts, most-granular CWTS Leiden subject categories (`topics`), and UN Sustainable Development Goal (`UNSDG`) badges.
+- **COAR & OpenAIRE v4 Compliance**: Maps work genres to the COAR Resource Type Vocabulary (`dc.type` + `oaire.resourceType`) and OA/license states to the COAR Access Rights Vocabulary (`dc.rights`) and OpenAIRE v4 `oaire.licenseCondition` / `dc.rights.uri`.
 - **CrossRef**: Author affiliations, funding information, and publisher data.
 - **DataCite**: Abstracts, datasets, and extended metadata.
 - **DOAJ**: Journal classification and APC information.
@@ -59,14 +61,16 @@ The result is a DSpace-ready output bundle with consistent metadata and import h
 ### 🏗️ **Output Management**
 
 - **Split Output Strategy**:
-  - `Items_With_PDF/`: Complete SAF packages with PDF files.
-  - `Items_Only_Link/`: SAF packages with DOI links (no PDF).
-  - `citations.ris`: RIS format citations for link-only items.
+  - `Items_With_PDF/`: Complete SAF packages with open-access PDF files.
+  - `Green/`: Green OA SAF packages (with PDFs when a direct repository PDF URL is available).
+  - `Items_Only_Link/`: Open-access SAF packages where automated PDF download failed (written to `citations.ris` for Zotero full-text recovery).
+  - `Metadata_Only/`: Metadata-only SAF packages (COAR `metadata only access`, no bitstream, excluded from `citations.ris`) for Closed and Bronze publications that have a Version of Record link (`dc.identifier.uri` / `dc.relation.uri`).
+  - `citations.ris`: RIS format citations for OA link-only items.
 - **DSpace Compatibility**: Full SAF (Simple Archive Format) support.
 - **Batch Import Scripts**: Automated DSpace import script generation.
 
 ### 🔒 **Quality Assurance**
-- **Strict OA Filtering**: Gold, Hybrid, Diamond, and Green OA only (Closed/Bronze skipped).
+- **OA & Closed VoR Routing**: Routes Gold, Hybrid, Diamond, and Green OA bitstreams while packaging Closed/Bronze works with verified Version of Record links into `Metadata_Only/` (excluded from `citations.ris` to avoid subscription PDF harvesting; configurable via `[Search] IncludeClosedAccess`).
 - **License Validation**: Creative Commons and publisher license verification.
 - **Metadata Completeness**: Guaranteed minimum metadata requirements.
 - **DSpace Duplicate Visibility**: Logs each DOI duplicate hit during processing when DSpace duplicate checking is enabled.
@@ -86,9 +90,14 @@ FedHarv/
 │   ├── run_harvester.py              # Entrypoint script
 │   ├── config.example.FedHarv.ini    # Config template
 │   ├── process_zotero_pdfs.py        # Zotero RIS PDF merger
+│   ├── process_zotero_rdf_to_folders.py # Zotero RDF PDF mover
+│   ├── ris_to_saf.py                 # RIS-to-DSpace SAF converter
 │   ├── zip_saf_packages.py           # DSpace SAF ZIP packager
 │   └── fedharv/                      # Package directory
 │       ├── __init__.py
+│       ├── cli.py
+│       ├── coar_access_rights.py
+│       ├── coar_resource_types.py
 │       ├── config.py
 │       ├── utils.py
 │       ├── api.py
@@ -118,10 +127,10 @@ FedHarv/
    - Runs publisher URL transformations and HTML meta-tag scrapers.
    - Runs sequential Playwright Chromium fallback (`process_playwright_queue`) for dynamic landing pages.
 
-5. **`export.py` (`MetadataExporter`)**
-   - Implements Dublin Core schema mapper (`map_to_dublin_core`).
-   - Generates SAF XML packages (`dublin_core.xml`, `metadata_oaire.xml`, `contents`).
-   - Outputs reports: CSV log files, RIS citation records, institution author registries, and publisher breakdowns.
+5. **`export.py` (`MetadataExporter`) & COAR Modules (`coar_access_rights.py`, `coar_resource_types.py`)**
+   - Implements DSpace 10 / OpenAIRE v4 SAF mapper (`map_to_dublin_core`) backed by COAR Controlled Vocabularies for Resource Types and Access Rights.
+   - Generates SAF XML packages (`dublin_core.xml`, `metadata_oaire.xml`, `metadata_person.xml`, `metadata_organization.xml`, `metadata_local.xml`, `contents`).
+   - Outputs reports: CSV log files (with COAR types/rights, FWCI, citation counts, Leiden topics, and UNSDGs), RIS citation records, institution author registries (with ORCID and OpenAlex Author IDs), and publisher breakdowns.
    - Creates DSpace shell batch import scripts.
 
 6. **`core.py` (`HarvesterEngine`)**
@@ -203,6 +212,18 @@ ApiUrl=https://scholar.uwindsor.ca/server/api
 AdminEmail=admin@uwindsor.ca
 BinPath=/dspace/bin/dspace
 DefaultCollectionHandle=123456789/0
+
+[Metadata]
+CoarResourceTypeField=oaire.resourceType
+LicenseConditionField=oaire.licenseCondition
+OpenAlexAuthorIdField=person.identifier.openalex
+LeidenTopicField=dc.subject
+SdgField=local.subject.sdg
+FwciField=local.metric.fwci
+CitationCountField=local.metric.citations
+VersionOfRecordField=dc.relation.uri
+SdgMinScore=0.4
+SdgArticlesOnly=no
 
 [Collections]
 School_of_Computer_Science=123456789/10
@@ -296,7 +317,8 @@ The output directory contains:
 ```
 FedHarv_Output/
 ├── Green/                               # Unpaywall Green OA routed here
-├── Items_With_PDF/                      # Successful downloads sorted by dept
+├── Metadata_Only/                       # Closed/Bronze metadata-only SAF items with VoR link
+├── Items_With_PDF/                      # Successful OA downloads sorted by dept
 │   └── School_of_Computer_Science/
 │       └── item_001/
 │           ├── dublin_core.xml          # Core metadata

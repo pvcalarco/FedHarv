@@ -1,6 +1,7 @@
 import zipfile
 
 from process_zotero_pdfs import _resolve_contained_path
+from process_zotero_rdf_to_folders import _resolve_contained_path as _rdf_resolve_contained_path
 from zip_saf_packages import zip_saf_packages
 
 
@@ -10,12 +11,13 @@ def test_resolve_contained_path_blocks_traversal_and_absolute_paths(tmp_path):
     pdf_file.parent.mkdir(parents=True)
     pdf_file.write_bytes(b"%PDF-1.4")
 
-    resolved = _resolve_contained_path(str(zotero_base), "files/1/paper.pdf")
-    assert resolved is not None
-    assert resolved.endswith("paper.pdf")
+    for resolver in (_resolve_contained_path, _rdf_resolve_contained_path):
+        resolved = resolver(str(zotero_base), "files/1/paper.pdf")
+        assert resolved is not None
+        assert resolved.endswith("paper.pdf")
 
-    assert _resolve_contained_path(str(zotero_base), "../../secret.txt") is None
-    assert _resolve_contained_path(str(zotero_base), str(pdf_file)) is None
+        assert resolver(str(zotero_base), "../../secret.txt") is None
+        assert resolver(str(zotero_base), str(pdf_file)) is None
 
 
 def test_zip_saf_packages_creates_zip_and_ignores_saf_packages_dir(tmp_path):

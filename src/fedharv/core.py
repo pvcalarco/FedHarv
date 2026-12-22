@@ -16,21 +16,28 @@ if __package__ in (None, ""):
     __package__ = "fedharv"
 
 from .api import APIClient, check_dspace_duplicate, parse_crossref_message
+from .coar_access_rights import resolve_access_right, resolve_license_uri
+from .coar_resource_types import resolve_coar_type
 from .config import ConfigManager
 from .export import MetadataExporter, generate_import_scripts, map_to_dublin_core, write_saf
 from .pdf import PDFDownloader, detect_department_from_pdf, resolve_url
 from .utils import (
     affiliation_matches_target,
+    clean_openalex_author_id,
+    clean_orcid,
     clean_text,
     deep_get,
     determine_primary_department,
     ensure_list_of_dicts,
     extract_all_affiliations,
+    extract_openalex_work_details,
     extract_target_affiliations,
     normalize_doi,
     normalize_license_uri,
     normalize_oa_status,
     normalize_string,
+    reconstruct_openalex_abstract,
+    resolve_vor_links,
     sanitize_filename,
 )
 
@@ -101,9 +108,7 @@ def robust_move_file(src, dst):
 
 
 def _clean_orcid(raw_orcid):
-    if not raw_orcid:
-        return None
-    return re.sub(r"^https?://orcid\.org/", "", str(raw_orcid).strip(), flags=re.IGNORECASE) or None
+    return clean_orcid(raw_orcid)
 
 
 def _format_crossref_author(auth):
@@ -155,8 +160,10 @@ class HarvesterEngine:
             "processed_hybrid": 0,
             "processed_diamond": 0,
             "processed_green": 0,
+            "processed_metadata_only": 0,
             "processed_bronze_closed": 0,
             "gold_metadata_only": 0,
+            "skipped_closed_no_vor": 0,
             "skipped_no_target_affiliation": 0,
             "pdf_sources": Counter(),
             "pdf_success": 0,
@@ -164,13 +171,19 @@ class HarvesterEngine:
             "pdf_skipped_existing": 0,
             "dept_resolved_from_pdf": 0,
             "enriched_crossref": 0,
+            "enriched_openalex": 0,
             "enriched_fundref": 0,
             "enriched_datacite": 0,
             "enriched_orcid": 0,
+            "enriched_openalex_author": 0,
             "enriched_doaj": 0,
+            "enriched_leiden_topics": 0,
+            "enriched_unsdg": 0,
             "dept_breakdown": defaultdict(Counter),
             "dept_publisher_breakdown": defaultdict(Counter),
-            "author_db": defaultdict(lambda: {"depts": set(), "emails": set(), "orcids": set()}),
+            "author_db": defaultdict(
+                lambda: {"depts": set(), "emails": set(), "orcids": set(), "openalex_ids": set()}
+            ),
         }
 
         safe_start = self.config.START_DATE.replace("-", "")
@@ -265,12 +278,21 @@ class HarvesterEngine:
             logging.info(f"--- Deduplication Complete: {crossref_new} new items added from Crossref ---")
         return list(unique_map.values())
 
-    def _iter_target_authors(self, item, cr):
-        """Yield (name, orcid, dept) tuples for authors matching TARGET_AFFIL across OpenAlex and CrossRef."""
-        target_affil = self.config.TARGET_AFFIL
+    @staticmethod
+    def _openalex_payload_of(item):
+        if item.get("source") == "openalex" and isinstance(item.get("raw"), dict):
+            return item["raw"]
+        if isinstance(item.get("openalex_raw"), dict):
+            return item["openalex_raw"]
+        return None
 
-        if item.get("source") == "openalex":
-            for ship in ensure_list_of_dicts(deep_get(item, ["raw", "authorships"])):
+    def _iter_target_authors(self, item, cr):
+        """Yield (name, orcid, openalex_id, dept) tuples for authors matching TARGET_AFFIL."""
+        target_affil = self.config.TARGET_AFFIL
+        oa_raw = self._openalex_payload_of(item)
+
+        if oa_raw:
+            for ship in ensure_list_of_dicts(oa_raw.get("authorships")):
                 inst_names = [
                     inst["display_name"]
                     for inst in ensure_list_of_dicts(ship.get("institutions"))
@@ -293,7 +315,8 @@ class HarvesterEngine:
 
                 yield (
                     deep_get(ship, ["author", "display_name"]),
-                    _clean_orcid(deep_get(ship, ["author", "orcid"])),
+                    clean_orcid(deep_get(ship, ["author", "orcid"])),
+                    clean_openalex_author_id(deep_get(ship, ["author", "id"])),
                     dept_found,
                 )
 
@@ -309,17 +332,21 @@ class HarvesterEngine:
 
                 yield (
                     _format_crossref_author(auth),
-                    _clean_orcid(auth.get("ORCID")),
+                    clean_orcid(auth.get("ORCID")),
+                    None,
                     aff_names[-1] if aff_names else None,
                 )
 
-    def _register_authors_and_orcids(self, item, cr):
+    def _register_authors_and_pids(self, item, cr):
         orcids = set()
+        openalex_ids = set()
         records = list(self._iter_target_authors(item, cr))
         with self.locks["stats"]:
-            for name, orcid, dept in records:
+            for name, orcid, oa_author_id, dept in records:
                 if orcid:
                     orcids.add(orcid)
+                if oa_author_id:
+                    openalex_ids.add(oa_author_id)
                 if not name:
                     continue
                 if "," not in name and " " in name:
@@ -329,35 +356,85 @@ class HarvesterEngine:
                 if orcid:
                     entry["orcids"].add(orcid)
                     self.STATS["enriched_orcid"] += 1
+                if oa_author_id:
+                    entry["openalex_ids"].add(oa_author_id)
+                    self.STATS["enriched_openalex_author"] += 1
                 if dept:
                     entry["depts"].add(dept)
-        return sorted(orcids)
+        return sorted(orcids), sorted(openalex_ids)
+
+    def _register_authors_and_orcids(self, item, cr):
+        orcids, _oa_ids = self._register_authors_and_pids(item, cr)
+        return orcids
 
     def _resolve_license(self, item, cr, upw, doaj_data):
-        final_license = (
-            deep_get(upw, ["best_oa_location", "license"])
-            or deep_get(item, ["raw", "primary_location", "license", "url"])
-            or deep_get(item, ["raw", "primary_location", "license"])
-        )
-        if not final_license and item.get("oa_status") in ("Hybrid", "Gold", "Diamond"):
+        oa_raw = self._openalex_payload_of(item) or {}
+        candidates = [
+            deep_get(upw, ["best_oa_location", "license"]),
+            deep_get(oa_raw, ["best_oa_location", "license"]),
+            deep_get(oa_raw, ["best_oa_location", "license_id"]),
+            deep_get(oa_raw, ["primary_location", "license", "url"]),
+            deep_get(oa_raw, ["primary_location", "license"]),
+            deep_get(oa_raw, ["primary_location", "license_id"]),
+        ]
+
+        if item.get("oa_status") in ("Hybrid", "Gold", "Diamond"):
             crossref_licenses = cr.get("license")
             if isinstance(crossref_licenses, list) and crossref_licenses:
                 first = crossref_licenses[0]
-                final_license = first.get("URL") if isinstance(first, dict) else first
+                cr_lic = first.get("URL") if isinstance(first, dict) else first
             elif isinstance(crossref_licenses, str):
-                final_license = crossref_licenses
-            if final_license:
-                logging.info(f"Using CrossRef license for {item.get('doi')}: {final_license}")
+                cr_lic = crossref_licenses
+            else:
+                cr_lic = None
+            if cr_lic:
+                candidates.append(cr_lic)
 
-        if not final_license and doaj_data.get("license"):
-            final_license = doaj_data["license"]
+        if doaj_data.get("license"):
+            candidates.append(doaj_data["license"])
 
-        if isinstance(final_license, str) and final_license and not final_license.startswith("http"):
-            final_license = normalize_license_uri(final_license)
-        return final_license if isinstance(final_license, str) else None
+        for cand in candidates:
+            if not isinstance(cand, str) or not cand.strip():
+                continue
+            resolved = resolve_license_uri(cand)
+            if resolved:
+                return resolved
+            # Preserve unrecognized explicit URLs while discarding non-URI pseudo-licenses like 'other-oa'
+            if cand.strip().lower().startswith(("http://", "https://")):
+                return normalize_license_uri(cand.strip())
+        return None
+
+    def _merge_openalex_enrichment(self, item, oa_work):
+        """Backfill OpenAlex work details (author PIDs, metrics, Leiden topics, UNSDGs) onto non-OpenAlex items."""
+        if not isinstance(oa_work, dict) or not oa_work:
+            return
+        item["openalex_raw"] = oa_work
+        details = extract_openalex_work_details(
+            oa_work, sdg_min_score=getattr(self.config, "SDG_MIN_SCORE", 0.4)
+        )
+        if details["openalex_id"] and not item.get("openalex_id"):
+            item["openalex_id"] = details["openalex_id"]
+        if details["raw_oa_status"] and not item.get("raw_oa_status"):
+            item["raw_oa_status"] = details["raw_oa_status"]
+        if details["fwci"] is not None and item.get("fwci") is None:
+            item["fwci"] = details["fwci"]
+        if details["cited_by_count"] is not None:
+            item["cited_by_count"] = details["cited_by_count"]
+        if details["leiden_topics"] and not item.get("leiden_topics"):
+            item["leiden_topics"] = details["leiden_topics"]
+        if details["unsdgs"] and not item.get("unsdgs"):
+            item["unsdgs"] = details["unsdgs"]
+        if not item.get("pdf_url"):
+            item["pdf_url"] = deep_get(oa_work, ["best_oa_location", "pdf_url"])
+        if not item.get("landing_page_url"):
+            item["landing_page_url"] = deep_get(oa_work, ["primary_location", "landing_page_url"])
+        if not item.get("openalex_abstract"):
+            item["openalex_abstract"] = reconstruct_openalex_abstract(oa_work.get("abstract_inverted_index"))
+        if item.get("oa_status") in (None, "Unknown") and details["raw_oa_status"]:
+            item["oa_status"] = normalize_oa_status(details["raw_oa_status"], item.get("doi"))
 
     def _fetch_primary_enrichment(self, item):
-        """Fetch CrossRef (reusing raw payload when already from CrossRef), Unpaywall, and DOAJ."""
+        """Fetch CrossRef (reusing raw payload when already from CrossRef), OpenAlex (when needed), Unpaywall, and DOAJ."""
         doi = item.get("doi")
         issn = item.get("issn")
 
@@ -366,14 +443,24 @@ class HarvesterEngine:
         else:
             cr = self.api_client.fetch_crossref_data(doi) if doi else {}
 
+        if item.get("source") != "openalex" and doi:
+            oa_work = self.api_client.fetch_openalex_work(doi)
+            if oa_work:
+                self._merge_openalex_enrichment(item, oa_work)
+                with self.locks["stats"]:
+                    self.STATS["enriched_openalex"] += 1
+
+        if item.get("cited_by_count") is None and cr.get("cited_by_count") is not None:
+            item["cited_by_count"] = cr["cited_by_count"]
+
         upw = self.api_client.fetch_unpaywall_data(doi) if doi else {}
         doaj_data = self.api_client.fetch_doaj_data(issn) if issn else {"is_doaj": False}
         return cr, upw, doaj_data
 
-    def _fetch_secondary_enrichment(self, item):
-        """Fetch DataCite only for kept items that need an abstract or dataset metadata."""
+    def _fetch_secondary_enrichment(self, item, has_abstract=False):
+        """Fetch DataCite only for kept items that still need an abstract or dataset metadata."""
         doi = item.get("doi")
-        needs_datacite = bool(doi) and (not item.get("openalex_abstract") or item.get("doctype") == "Dataset")
+        needs_datacite = bool(doi) and (not has_abstract or item.get("doctype") == "Dataset")
         return self.api_client.fetch_datacite_data(doi) if needs_datacite else {}
 
     def _classify_route(self, item, upw):
@@ -402,6 +489,12 @@ class HarvesterEngine:
                 else:
                     self.STATS["processed_gold"] += 1
             return "Items_With_PDF", False
+
+        if status in ("Closed", "Bronze", "Unknown") and getattr(self.config, "INCLUDE_CLOSED_ACCESS", True):
+            with self.locks["stats"]:
+                self.STATS["processed_metadata_only"] += 1
+                self.STATS["processed_bronze_closed"] += 1
+            return "Metadata_Only", False
 
         return None, False
 
@@ -479,12 +572,30 @@ class HarvesterEngine:
             elif item.get("oa_status") in ("Unknown", "Closed") and doaj_data.get("is_doaj"):
                 item["oa_status"] = "Gold"
 
-            if item.get("oa_status") in ("Closed", "Bronze", "Unknown"):
-                with self.locks["stats"]:
-                    self.STATS["processed_bronze_closed"] += 1
-                return None
+            vor_info = resolve_vor_links(item, cr_data=cr, upw_data=upw)
 
+            if item.get("oa_status") in ("Closed", "Bronze", "Unknown"):
+                if not getattr(self.config, "INCLUDE_CLOSED_ACCESS", True):
+                    with self.locks["stats"]:
+                        self.STATS["processed_bronze_closed"] += 1
+                    return None
+                if not vor_info["has_vor"]:
+                    with self.locks["stats"]:
+                        self.STATS["skipped_closed_no_vor"] += 1
+                    return None
+                item["is_metadata_only"] = True
+
+            oa_enrichment_wrapper = (
+                {"source": "openalex", "raw": item["openalex_raw"]}
+                if isinstance(item.get("openalex_raw"), dict)
+                else item
+            )
             all_affs = extract_all_affiliations(item, cr)
+            if oa_enrichment_wrapper is not item:
+                for extra_aff in extract_all_affiliations(oa_enrichment_wrapper, {}):
+                    if extra_aff not in all_affs:
+                        all_affs.append(extra_aff)
+
             if self.config.STRICT_AFFILIATION_MATCH and not affiliation_matches_target(
                 all_affs, self.config.TARGET_AFFIL
             ):
@@ -497,7 +608,8 @@ class HarvesterEngine:
                 return None
 
             # Stage 2: Secondary enrichment only for kept items
-            dc_data = self._fetch_secondary_enrichment(item)
+            has_existing_abs = bool(item.get("openalex_abstract") or cr.get("abstract"))
+            dc_data = self._fetch_secondary_enrichment(item, has_abstract=has_existing_abs)
             if dc_data.get("abstract"):
                 with self.locks["stats"]:
                     self.STATS["enriched_datacite"] += 1
@@ -505,20 +617,46 @@ class HarvesterEngine:
             enrich = {
                 "publisher": cr.get("publisher"),
                 "license": self._resolve_license(item, cr, upw, doaj_data),
-                "abstract": dc_data.get("abstract") or item.get("openalex_abstract"),
+                "abstract": dc_data.get("abstract") or item.get("openalex_abstract") or cr.get("abstract"),
                 "funders": cr.get("funders", []),
                 "authors": cr.get("authors", []),
                 "crossref_pdf": cr.get("crossref_pdf"),
+                "vor_url": vor_info["publisher_vor_url"],
+                "best_vor_url": vor_info["best_vor_url"],
             }
 
-            paper_orcids = self._register_authors_and_orcids(item, cr)
-            target_affs = extract_target_affiliations(item, cr, self.config.TARGET_AFFIL)
+            with self.locks["stats"]:
+                if item.get("leiden_topics"):
+                    self.STATS["enriched_leiden_topics"] += 1
+                if item.get("unsdgs"):
+                    self.STATS["enriched_unsdg"] += 1
+
+            paper_orcids, paper_openalex_ids = self._register_authors_and_pids(item, cr)
+            target_affs = extract_target_affiliations(oa_enrichment_wrapper, cr, self.config.TARGET_AFFIL)
             dept = determine_primary_department(
                 target_affs, self.config.UNIT_MAP, self.config.TARGET_AFFIL, sorted_keys=self._sorted_unit_keys
             )
             pub_name = enrich.get("publisher") or item.get("publisher") or "Unknown"
 
-            md = map_to_dublin_core(item, enrich, all_affs, paper_orcids)
+            coar_type = resolve_coar_type(
+                item.get("raw_type"),
+                source=item.get("source", "openalex"),
+                fallback_doctype=doctype,
+            )
+            coar_access = resolve_access_right(
+                item.get("oa_status") or item.get("raw_oa_status"),
+                is_metadata_only=bool(item.get("is_metadata_only")),
+            )
+
+            md = map_to_dublin_core(
+                item,
+                enrich,
+                all_affs,
+                paper_orcids,
+                paper_openalex_ids=paper_openalex_ids,
+                metadata_fields=self.config.METADATA_FIELDS,
+                sdg_articles_only=self.config.SDG_ARTICLES_ONLY,
+            )
             item_dir = os.path.join(self.config.OUTPUT_DIR, target_folder, dept, f"item_{str(idx).zfill(3)}")
 
             pdf_success, source, landing_url, temp_pdf, dest_pdf, should_defer = self._acquire_pdf(
@@ -538,6 +676,8 @@ class HarvesterEngine:
                 "md": md,
                 "enrich": enrich,
                 "doctype": doctype,
+                "coar_type": coar_type,
+                "coar_access": coar_access,
             }
             if should_defer:
                 with self.locks["stats"]:
@@ -632,27 +772,61 @@ class HarvesterEngine:
 
         if not pdf_success:
             doi = item.get("doi")
-            link_text = f"DOI: https://doi.org/{doi}\n" if doi else f"Title: {item.get('title') or 'Untitled'}\n"
+            pub_vor = (enrich or {}).get("vor_url")
+            best_vor = (enrich or {}).get("best_vor_url")
+            if doi:
+                link_lines = [f"DOI: https://doi.org/{doi}"]
+                if target_folder == "Metadata_Only" and pub_vor:
+                    link_lines.append(f"VoR: {pub_vor}")
+                link_text = "\n".join(link_lines) + "\n"
+            elif best_vor:
+                link_text = f"VoR: {best_vor}\n"
+            else:
+                link_text = f"Title: {item.get('title') or 'Untitled'}\n"
             with open(os.path.join(item_dir, "link.txt"), "w", encoding="utf-8") as f:
                 f.write(link_text)
 
         write_saf(md, item_dir, "article.pdf" if pdf_success else None)
 
+        coar_type = task.get("coar_type") or resolve_coar_type(
+            item.get("raw_type"),
+            source=item.get("source", "openalex"),
+            fallback_doctype=doctype,
+        )
+        coar_access = task.get("coar_access") or resolve_access_right(
+            item.get("oa_status") or item.get("raw_oa_status"),
+            is_metadata_only=bool(item.get("is_metadata_only")),
+        )
+        vor_csv = (
+            (enrich or {}).get("best_vor_url")
+            or (enrich or {}).get("vor_url")
+            or (f"https://doi.org/{item['doi']}" if item.get("doi") else "")
+        )
         with self.locks["csv"]:
             self.metadata_exporter.write_csv_row({
                 "DOI": item.get("doi"),
                 "Title": item.get("title"),
                 "ISSN": item.get("issn"),
                 "Doc_Type": doctype,
+                "COAR_Resource_Type": coar_type.label,
+                "COAR_Resource_Type_URI": coar_type.uri,
                 "Source": item.get("source"),
                 "Folder_Type": target_folder,
                 "Dept": dept,
                 "PDF_Status": "OK" if pdf_success else "Missing",
                 "PDF_Source": source,
                 "OA_Status": item.get("oa_status"),
+                "COAR_Access_Right": coar_access.label,
+                "COAR_Access_Right_URI": coar_access.uri,
+                "License_URI": enrich.get("license") or "",
+                "VoR_URL": vor_csv,
+                "Cited_By_Count": "" if item.get("cited_by_count") is None else item.get("cited_by_count"),
+                "FWCI": "" if item.get("fwci") is None else item.get("fwci"),
+                "Leiden_Topics": "; ".join(item.get("leiden_topics") or []),
+                "UNSDGs": "; ".join(item.get("unsdgs") or []),
             })
 
-        if not pdf_success:
+        if not pdf_success and target_folder != "Metadata_Only":
             with self.locks["ris"]:
                 self.metadata_exporter.write_ris_entry(item, enrich)
 
@@ -737,7 +911,7 @@ class HarvesterEngine:
 
     def cleanup_empty_collection_dirs(self):
         """Prune empty directories beneath output collection roots after harvesting."""
-        collection_roots = ("Green", "Items_With_PDF", "Items_Only_Link")
+        collection_roots = ("Green", "Items_With_PDF", "Items_Only_Link", "Metadata_Only")
         removed = 0
 
         for collection in collection_roots:

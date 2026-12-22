@@ -123,11 +123,13 @@ def test_build_saf_from_ris_uses_sibling_report_and_writes_dublin_core(tmp_path)
     assert dc_values[("date", "issued")] == "2026-02-10"
     assert dc_values[("identifier", "doi")] == "10.1000/nurs.2"
     assert dc_values[("identifier", "uri")] == "https://doi.org/10.1000/nurs.2"
-    assert dc_values[("rights", "none")] == "Gold"
+    assert dc_values[("rights", "none")] == "open access"
+    assert dc_values[("type", "none")] == "journal article"
     assert dc_values[("language", "iso")] == "en_CA"
 
     oaire_root = ET.parse(item_dir / "metadata_oaire.xml").getroot()
     oaire_values = {(el.attrib["element"], el.attrib["qualifier"]): el.text for el in oaire_root.findall("dcvalue")}
+    assert oaire_values[("resourceType", "none")] == "http://purl.org/coar/resource_type/c_6501"
     assert oaire_values[("citation", "title")] == "Journal of Nursing"
     assert oaire_values[("citation", "startPage")] == "10"
     assert oaire_values[("citation", "endPage")] == "22"

@@ -127,14 +127,23 @@ DOMAIN_URL_TRANSFORMS = {
 }
 
 DOCTYPE_MAPPINGS = {
-    "review": "Article",
+    "review": "Review",
+    "book-review": "Book Review",
+    "editorial": "Editorial",
+    "preprint": "Preprint",
+    "posted-content": "Preprint",
+    "data-paper": "Data Paper",
+    "software-paper": "Article",
+    "software": "Software",
+    "standard": "Technical Report",
+    "dissertation": "Thesis",
     "chapter": "Book Chapter", "ch": "Book Chapter", "book-chapter": "Book Chapter",
     "book": "Book", "bk": "Book",
-    "conference-paper": "Conference Paper",
+    "conference-paper": "Conference Paper", "proceedings-article": "Conference Paper",
     "conference": "Conference Paper", "proceeding": "Conference Paper", "cp": "Conference Paper",
     "data": "Dataset", "dataset": "Dataset", "dp": "Dataset",
-    "report": "Technical Report", "rp": "Technical Report",
-    "letter": "Article", "le": "Article", "note": "Article", "no": "Article",
+    "report": "Report", "rp": "Technical Report",
+    "letter": "Letter", "le": "Letter", "note": "Article", "no": "Article",
     "short survey": "Article", "sh": "Article",
     "journal-article": "Article",
     "book-section": "Book Chapter",
@@ -146,6 +155,8 @@ OA_STATUS_MAPPINGS = {
     "hybrid": "Hybrid",
     "green": "Green", "repository": "Green",
     "bronze": "Bronze",
+    "closed": "Closed",
+    "unknown": "Unknown",
 }
 
 LICENSE_URI_MAPPINGS = {
@@ -170,7 +181,64 @@ CC_LICENSE_NAMES = {
     "https://creativecommons.org/licenses/by-nd/4.0/": "Creative Commons CC-BY-ND 4.0 International",
     "https://creativecommons.org/licenses/by-nc-nd/4.0/": "Creative Commons CC-BY-NC-ND 4.0 International",
     "https://creativecommons.org/licenses/by-nc-sa/4.0/": "Creative Commons CC-BY-NC-SA 4.0 International",
+    "https://creativecommons.org/publicdomain/zero/1.0/": "Creative Commons CC0 1.0 Universal",
+    "https://creativecommons.org/publicdomain/mark/1.0/": "Creative Commons Public Domain Mark 1.0",
 }
+
+UN_SDG_TITLES = {
+    1: "No Poverty",
+    2: "Zero Hunger",
+    3: "Good Health and Well-Being",
+    4: "Quality Education",
+    5: "Gender Equality",
+    6: "Clean Water and Sanitation",
+    7: "Affordable and Clean Energy",
+    8: "Decent Work and Economic Growth",
+    9: "Industry, Innovation and Infrastructure",
+    10: "Reduced Inequalities",
+    11: "Sustainable Cities and Communities",
+    12: "Responsible Consumption and Production",
+    13: "Climate Action",
+    14: "Life Below Water",
+    15: "Life on Land",
+    16: "Peace, Justice and Strong Institutions",
+    17: "Partnerships for the Goals",
+}
+
+DEFAULT_METADATA_FIELDS = {
+    "coar_resource_type": ("oaire", "resourceType", None),
+    "license_condition": ("oaire", "licenseCondition", None),
+    "openalex_author_id": ("person", "identifier", "openalex"),
+    "leiden_topic": ("dc", "subject", None),
+    "sdg": ("local", "subject", "sdg"),
+    "fwci": ("local", "metric", "fwci"),
+    "citations": ("local", "metric", "citations"),
+    "vor_url": ("dc", "relation", "uri"),
+}
+
+_METADATA_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+
+
+def parse_metadata_field(field_spec):
+    """
+    Parse a DSpace dotted field specification ('schema.element' or 'schema.element.qualifier')
+    into a (schema, element, qualifier) tuple, or None when disabled ('none' / 'disabled' / '').
+    """
+    if field_spec is None:
+        return None
+    if isinstance(field_spec, tuple) and len(field_spec) == 3:
+        return field_spec
+    cleaned = str(field_spec).strip()
+    if not cleaned or cleaned.lower() in ("none", "disabled", "off", "false"):
+        return None
+    parts = [p.strip() for p in cleaned.split(".")]
+    if len(parts) not in (2, 3) or not all(_METADATA_TOKEN_RE.match(p) for p in parts):
+        raise ConfigError(
+            f"Invalid DSpace metadata field '{field_spec}'. Expected 'schema.element' or 'schema.element.qualifier'."
+        )
+    schema, element = parts[0], parts[1]
+    qualifier = parts[2] if len(parts) == 3 and parts[2].lower() != "none" else None
+    return (schema, element, qualifier)
 
 
 def resolve_config_path(config_file):
@@ -293,6 +361,9 @@ class ConfigManager:
             self.ENABLE_CROSSREF_DISCOVERY = self.config.getboolean(
                 "Search", "EnableCrossrefDiscovery", fallback=False
             )
+            self.INCLUDE_CLOSED_ACCESS = self.config.getboolean(
+                "Search", "IncludeClosedAccess", fallback=True
+            )
 
             start_dt = validate_date(self.START_DATE)
             end_dt = validate_date(self.END_DATE)
@@ -350,6 +421,34 @@ class ConfigManager:
                     handle = val.strip()
                     if key_clean and handle:
                         self.COLLECTION_MAP[key_clean] = handle
+
+            self.METADATA_FIELDS = dict(DEFAULT_METADATA_FIELDS)
+            metadata_option_map = {
+                "coar_resource_type": ("CoarResourceTypeField", "oaire.resourceType"),
+                "license_condition": ("LicenseConditionField", "oaire.licenseCondition"),
+                "openalex_author_id": ("OpenAlexAuthorIdField", "person.identifier.openalex"),
+                "leiden_topic": ("LeidenTopicField", "dc.subject"),
+                "sdg": ("SdgField", "local.subject.sdg"),
+                "fwci": ("FwciField", "local.metric.fwci"),
+                "citations": ("CitationCountField", "local.metric.citations"),
+                "vor_url": ("VersionOfRecordField", "dc.relation.uri"),
+            }
+            for field_key, (opt_name, default_spec) in metadata_option_map.items():
+                if self.config.has_option("Metadata", opt_name):
+                    raw_spec = self.config.get("Metadata", opt_name)
+                    self.METADATA_FIELDS[field_key] = parse_metadata_field(raw_spec)
+                else:
+                    self.METADATA_FIELDS[field_key] = parse_metadata_field(default_spec)
+
+            raw_sdg_score = self._get_optional("Metadata", "SdgMinScore", default="0.4")
+            try:
+                self.SDG_MIN_SCORE = float(raw_sdg_score)
+            except ValueError as exc:
+                raise ConfigError(f"SdgMinScore ('{raw_sdg_score}') must be a number between 0.0 and 1.0.") from exc
+            if not (0.0 <= self.SDG_MIN_SCORE <= 1.0):
+                raise ConfigError(f"SdgMinScore ({self.SDG_MIN_SCORE}) must be between 0.0 and 1.0.")
+
+            self.SDG_ARTICLES_ONLY = self.config.getboolean("Metadata", "SdgArticlesOnly", fallback=False)
         except ConfigError:
             raise
         except (configparser.NoSectionError, configparser.NoOptionError, ValueError) as exc:

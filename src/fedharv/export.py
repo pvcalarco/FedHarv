@@ -4,10 +4,34 @@ import os
 import shlex
 import xml.etree.ElementTree as ET
 
-from .config import CC_LICENSE_NAMES
-from .utils import clean_abstract, clean_text, normalize_doi, sanitize_filename
+from .coar_access_rights import resolve_access_right, resolve_license_uri
+from .coar_resource_types import resolve_coar_type
+from .config import DEFAULT_METADATA_FIELDS, parse_metadata_field
+from .utils import (
+    clean_abstract,
+    clean_openalex_author_id,
+    clean_orcid,
+    clean_text,
+    extract_leiden_topics,
+    extract_unsdg_badges,
+    is_doi_resolver_url,
+    is_safe_http_url,
+    normalize_doi,
+    parse_numeric_metric,
+    resolve_vor_links,
+    sanitize_filename,
+)
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_ARTICLE_COAR_LABELS = frozenset({
+    "journal article",
+    "review article",
+    "preprint",
+    "editorial",
+    "letter",
+    "data paper",
+    "contribution to journal",
+})
 
 
 def _sanitize_csv_cell(value):
@@ -16,13 +40,36 @@ def _sanitize_csv_cell(value):
     return value
 
 
-def map_to_dublin_core(item, enrich, all_affils, paper_orcids):
+def _resolve_field_map(metadata_fields):
+    resolved = dict(DEFAULT_METADATA_FIELDS)
+    if not metadata_fields:
+        return resolved
+    for key, spec in metadata_fields.items():
+        resolved[key] = parse_metadata_field(spec)
+    return resolved
+
+
+def map_to_dublin_core(
+    item,
+    enrich,
+    all_affils,
+    paper_orcids,
+    paper_openalex_ids=None,
+    metadata_fields=None,
+    sdg_articles_only=False,
+):
     md = []
+    fields = _resolve_field_map(metadata_fields)
 
     def add(schema, element, qualifier, value):
-        cleaned = clean_text(value) if value else None
+        cleaned = clean_text(value) if value is not None and value != "" else None
         if cleaned:
             md.append({"schema": schema, "element": element, "qualifier": qualifier, "value": cleaned})
+
+    def add_configured(field_key, value):
+        spec = fields.get(field_key)
+        if spec is not None:
+            add(spec[0], spec[1], spec[2], value)
 
     add("dc", "title", None, item.get("title"))
 
@@ -39,20 +86,43 @@ def map_to_dublin_core(item, enrich, all_affils, paper_orcids):
             doi_value = raw_data.get("DOI")
     doi_value = normalize_doi(doi_value)
 
+    vor_info = resolve_vor_links(item)
+    raw_vor_override = (enrich or {}).get("vor_url")
+    publisher_vor_url = (
+        raw_vor_override.strip()
+        if isinstance(raw_vor_override, str)
+        and is_safe_http_url(raw_vor_override)
+        and not is_doi_resolver_url(raw_vor_override)
+        else vor_info["publisher_vor_url"]
+    )
+
     if doi_value:
         add("dc", "identifier", "doi", doi_value)
         add("dc", "identifier", "uri", f"https://doi.org/{doi_value}")
+    elif publisher_vor_url:
+        add("dc", "identifier", "uri", publisher_vor_url)
 
-    lic_uri = enrich.get("license")
-    if lic_uri and lic_uri in CC_LICENSE_NAMES:
-        add("dc", "rights", None, CC_LICENSE_NAMES[lic_uri])
+    if publisher_vor_url:
+        add_configured("vor_url", publisher_vor_url)
+
+    # COAR Access Rights + OpenAIRE v4 License Condition
+    access_right = resolve_access_right(
+        item.get("oa_status") or item.get("raw_oa_status"),
+        is_embargoed=bool(item.get("is_embargoed")),
+        is_restricted=bool(item.get("is_restricted")),
+        is_metadata_only=bool(item.get("is_metadata_only")),
+    )
+    add("dc", "rights", None, access_right.label)
+
+    raw_lic = (enrich or {}).get("license")
+    lic_uri = resolve_license_uri(raw_lic)
+    if lic_uri is None and isinstance(raw_lic, str) and raw_lic.strip().lower().startswith(("http://", "https://")):
+        lic_uri = raw_lic.strip()
+    if lic_uri:
         add("dc", "rights", "uri", lic_uri)
-    else:
-        add("dc", "rights", None, item.get("oa_status"))
-        if lic_uri:
-            add("dc", "rights", "uri", lic_uri)
+        add_configured("license_condition", lic_uri)
 
-    for funder in enrich.get("funders") or []:
+    for funder in (enrich or {}).get("funders") or []:
         add("dc", "description", "sponsorship", funder)
     for aff in all_affils or []:
         add("organization", "legalName", None, aff)
@@ -61,8 +131,20 @@ def map_to_dublin_core(item, enrich, all_affils, paper_orcids):
             add("dc", "contributor", "author", auth.get("name"))
         else:
             add("dc", "contributor", "author", auth)
+
+    seen_orcids = set()
     for oid in paper_orcids or []:
-        add("person", "identifier", "orcid", oid)
+        cleaned_oid = clean_orcid(oid)
+        if cleaned_oid and cleaned_oid not in seen_orcids:
+            seen_orcids.add(cleaned_oid)
+            add("person", "identifier", "orcid", cleaned_oid)
+
+    seen_oa_ids = set()
+    for oa_id in paper_openalex_ids or []:
+        cleaned_oa_id = clean_openalex_author_id(oa_id)
+        if cleaned_oa_id and cleaned_oa_id not in seen_oa_ids:
+            seen_oa_ids.add(cleaned_oa_id)
+            add_configured("openalex_author_id", cleaned_oa_id)
 
     add("oaire", "citation", "title", item.get("journal"))
     if item.get("volume"):
@@ -71,20 +153,77 @@ def map_to_dublin_core(item, enrich, all_affils, paper_orcids):
         add("oaire", "citation", "issue", item["issue"])
     if item.get("pages"):
         add("dc", "format", "extent", item["pages"])
-        parts = str(item["pages"]).split("-")
+        parts = str(item["pages"]).split("-", 1)
         add("oaire", "citation", "startPage", parts[0])
-        if len(parts) > 1 and parts[1]:
+        if len(parts) > 1 and parts[1] and parts[1] != parts[0]:
             add("oaire", "citation", "endPage", parts[1])
     if item.get("issn"):
         add("dc", "identifier", "issn", item["issn"])
 
-    abstract = enrich.get("abstract")
+    # COAR Resource Type resolution (used for dc.type, oaire.resourceType, and UNSDG literature check)
+    coar_type = resolve_coar_type(
+        item.get("raw_type"),
+        source=item.get("source", "openalex"),
+        fallback_doctype=item.get("doctype"),
+    )
+
+    # Granular CWTS Leiden subject categories (OpenAlex topics[].display_name)
+    raw_oa = item.get("raw") if item.get("source") == "openalex" and isinstance(item.get("raw"), dict) else (
+        item.get("openalex_raw") if isinstance(item.get("openalex_raw"), dict) else None
+    )
+    leiden_topics = item.get("leiden_topics")
+    if leiden_topics is None and raw_oa:
+        leiden_topics = extract_leiden_topics(raw_oa)
+    seen_topics = set()
+    for topic in leiden_topics or []:
+        if isinstance(topic, str) and topic.strip():
+            key = topic.strip().lower()
+            if key not in seen_topics:
+                seen_topics.add(key)
+                add_configured("leiden_topic", topic.strip())
+
+    # UNSDG badges (literature works by default; article-only when SdgArticlesOnly = yes)
+    eligible_for_sdg = (
+        coar_type.label in _ARTICLE_COAR_LABELS
+        if sdg_articles_only
+        else coar_type.general == "literature"
+    )
+    if eligible_for_sdg:
+        unsdgs = item.get("unsdgs")
+        if unsdgs is None and raw_oa:
+            unsdgs = extract_unsdg_badges(raw_oa)
+        seen_sdgs = set()
+        for badge in unsdgs or []:
+            if isinstance(badge, str) and badge.strip():
+                key = badge.strip().lower()
+                if key not in seen_sdgs:
+                    seen_sdgs.add(key)
+                    add_configured("sdg", badge.strip())
+
+    # Bibliometric impact values (FWCI and citation count, preserving 0 / 0.0 when available)
+    fwci_val = item.get("fwci")
+    if fwci_val is None and raw_oa:
+        fwci_val = raw_oa.get("fwci")
+    parsed_fwci = parse_numeric_metric(fwci_val, as_int=False)
+    if parsed_fwci is not None:
+        add_configured("fwci", str(parsed_fwci))
+
+    citations_val = item.get("cited_by_count")
+    if citations_val is None and raw_oa:
+        citations_val = raw_oa.get("cited_by_count")
+    parsed_citations = parse_numeric_metric(citations_val, as_int=True)
+    if parsed_citations is not None:
+        add_configured("citations", str(parsed_citations))
+
+    abstract = (enrich or {}).get("abstract")
     if abstract:
         add("dc", "description", "abstract", clean_abstract(abstract))
-    pub = item.get("publisher") or enrich.get("publisher")
+    pub = item.get("publisher") or (enrich or {}).get("publisher")
     if pub:
         add("dc", "publisher", None, pub)
-    add("dc", "type", None, item.get("doctype", "Article"))
+
+    add("dc", "type", None, coar_type.label)
+    add_configured("coar_resource_type", coar_type.uri)
     add("dc", "language", "iso", "en_CA")
     return md
 
@@ -145,9 +284,9 @@ def generate_import_scripts(
 def generate_ris_block(item, enrich):
     dt = (item.get("doctype") or "Article").lower()
     ty = "JOUR"
-    if "book chapter" in dt:
+    if "book chapter" in dt or "book part" in dt:
         ty = "CHAP"
-    elif "book" in dt:
+    elif "book" in dt and "review" not in dt:
         ty = "BOOK"
     elif "conference" in dt or "proceeding" in dt:
         ty = "CONF"
@@ -155,6 +294,12 @@ def generate_ris_block(item, enrich):
         ty = "DATA"
     elif "report" in dt:
         ty = "RPRT"
+    elif "preprint" in dt:
+        ty = "UNPB"
+    elif "thesis" in dt or "dissertation" in dt:
+        ty = "THES"
+    elif "software" in dt:
+        ty = "COMP"
 
     lines = [f"TY  - {ty}"]
     title = clean_text(item.get("title"))
@@ -180,9 +325,9 @@ def generate_ris_block(item, enrich):
         lines.append(f"IS  - {item['issue']}")
 
     if item.get("pages"):
-        parts = str(item["pages"]).split("-")
+        parts = str(item["pages"]).split("-", 1)
         lines.append(f"SP  - {parts[0]}")
-        if len(parts) > 1 and parts[1]:
+        if len(parts) > 1 and parts[1] and parts[1] != parts[0]:
             lines.append(f"EP  - {parts[1]}")
 
     if item.get("issn"):
@@ -192,7 +337,7 @@ def generate_ris_block(item, enrich):
     if doi:
         lines.append(f"DO  - {doi}")
 
-    abstract = enrich.get("abstract")
+    abstract = (enrich or {}).get("abstract")
     if abstract:
         cleaned_abs = clean_text(abstract)
         if cleaned_abs:
@@ -201,7 +346,7 @@ def generate_ris_block(item, enrich):
     if doi:
         lines.append(f"UR  - https://doi.org/{doi}")
 
-    pub = item.get("publisher") or enrich.get("publisher")
+    pub = item.get("publisher") or (enrich or {}).get("publisher")
     if pub:
         lines.append(f"PB  - {pub}")
 
@@ -213,8 +358,26 @@ class MetadataExporter:
     """Manages writing harvested data to CSV reports, RIS blocks, and author registries."""
 
     CSV_FIELDNAMES = [
-        "DOI", "Title", "ISSN", "Doc_Type", "Source", "Folder_Type",
-        "Dept", "PDF_Status", "PDF_Source", "OA_Status",
+        "DOI",
+        "Title",
+        "ISSN",
+        "Doc_Type",
+        "COAR_Resource_Type",
+        "COAR_Resource_Type_URI",
+        "Source",
+        "Folder_Type",
+        "Dept",
+        "PDF_Status",
+        "PDF_Source",
+        "OA_Status",
+        "COAR_Access_Right",
+        "COAR_Access_Right_URI",
+        "License_URI",
+        "VoR_URL",
+        "Cited_By_Count",
+        "FWCI",
+        "Leiden_Topics",
+        "UNSDGs",
     ]
 
     def __init__(self, output_dir, csv_file, ris_file, author_file, publisher_report_file, institution_name):
@@ -280,7 +443,12 @@ class MetadataExporter:
             af.write(f"{self.institution_name} Author Registry\n")
             af.write("=" * (len(self.institution_name) + 16) + "\n")
             for name, data in sorted(author_db.items()):
-                depts = "; ".join(sorted(data["depts"])) if data["depts"] else "Unknown"
-                emails = ", ".join(sorted(e for e in data["emails"] if e)) if data["emails"] else "N/A"
-                orcids = ", ".join(sorted(o for o in data["orcids"] if o)) if data["orcids"] else "N/A"
-                af.write(f"{name} : {depts} : {emails} : {orcids}\n")
+                depts = "; ".join(sorted(data["depts"])) if data.get("depts") else "Unknown"
+                emails = ", ".join(sorted(e for e in data.get("emails", ()) if e)) if data.get("emails") else "N/A"
+                orcids = ", ".join(sorted(o for o in data.get("orcids", ()) if o)) if data.get("orcids") else "N/A"
+                openalex_ids = (
+                    ", ".join(sorted(a for a in data.get("openalex_ids", ()) if a))
+                    if data.get("openalex_ids")
+                    else "N/A"
+                )
+                af.write(f"{name} : {depts} : {emails} : {orcids} : {openalex_ids}\n")

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- COAR Resource Type Vocabulary module (`fedharv.coar_resource_types`) and COAR Access Rights / OpenAIRE v4 License Condition module (`fedharv.coar_access_rights`) supporting OpenAlex, CrossRef, ORCID, RIS, and normalized doctype inputs, emitting `dc.type`, `oaire.resourceType`, `dc.rights`, `dc.rights.uri`, and `oaire.licenseCondition`.
+- OpenAlex Author ID harvesting (`A...`) attached alongside ORCID as `person.identifier.openalex` in `metadata_person.xml` and added as a dedicated column in the generated Author Registry.
+- Publication impact metrics (`FWCI` and `cited_by_count`), most-granular CWTS Leiden subject categories (`topics[].display_name` -> `dc.subject`), and UN Sustainable Development Goal (`UNSDG`) badges (`local.subject.sdg`, formatted as `SDG <N>: <Title>`) in both SAF XML and `harvest_report_*.csv`.
+- OpenAlex single-work DOI enrichment (`APIClient.fetch_openalex_work`) to backfill author PIDs, FWCI, citation counts, Leiden topics, and UNSDGs for CrossRef-discovered and `ris_to_saf.py --enrich` records.
+- Configurable `[Metadata]` section in `config.ini` allowing DSpace SAF target fields, `SdgMinScore`, and `SdgArticlesOnly` to be customized or disabled without code changes.
+- Metadata-only harvesting for Closed, Bronze, and Unknown-OA publications that have a Version of Record (VoR) link (`[Search] IncludeClosedAccess = yes`), routing packages into `Metadata_Only/` with COAR `metadata only access`, writing DOI and direct publisher VoR links to `dc.identifier.uri` and `dc.relation.uri` (`[Metadata] VersionOfRecordField`) plus `VoR_URL` in CSV reports, and excluding them from `citations.ris`.
+
+### Fixed
+- Added `"closed"` and `"unknown"` to `OA_STATUS_MAPPINGS` so `normalize_oa_status("closed")` no longer falls back to `"Open Access"`.
+- Synced `requirements.txt` with `pyproject.toml` (adding `pypdf>=4.0.0` for container builds and removing unused `backoff`/`ratelimit` dependencies).
+- Hardened `src/process_zotero_rdf_to_folders.py` against attachment path traversal and replaced its hardcoded output directory with `--config` / `--base-dir` CLI options.
+- Prevented identical OpenAlex electronic article numbers (`first_page == last_page`) from duplicating as `e100-e100` in `dc.format.extent` and `oaire.citation.endPage`.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added

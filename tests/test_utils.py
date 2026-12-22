@@ -2,18 +2,24 @@ from pathlib import Path
 
 import pytest
 
-from fedharv.config import ConfigError, ConfigManager
+from fedharv.config import ConfigError, ConfigManager, parse_metadata_field
 from fedharv.utils import (
     affiliation_matches_target,
+    clean_openalex_author_id,
+    clean_orcid,
     clean_text,
     deep_get,
     determine_primary_department,
     encode_doi_for_url,
     ensure_list_of_dicts,
+    extract_leiden_topics,
+    extract_openalex_work_details,
     extract_target_affiliations,
+    extract_unsdg_badges,
     load_from_cache,
     normalize_doctype,
     normalize_oa_status,
+    resolve_vor_links,
     save_to_cache,
 )
 
@@ -30,6 +36,8 @@ def test_ensure_list_of_dicts_filters_non_dict_items():
 
 def test_normalize_oa_status_for_scielo_prefix_forces_diamond():
     assert normalize_oa_status("gold", doi="10.1590/abcd.123") == "Diamond"
+    assert normalize_oa_status("closed") == "Closed"
+    assert normalize_oa_status("unknown") == "Unknown"
 
 
 def test_normalize_doctype_maps_book_section_to_book_chapter():
@@ -193,3 +201,87 @@ def test_extract_target_affiliations_excludes_external_coauthors():
     target_affs = extract_target_affiliations(item, cr, "University of Windsor")
     assert all("Windsor" in a for a in target_affs)
     assert not any("Chemistry" in a or "Physics" in a for a in target_affs)
+
+
+def test_clean_pid_helpers_and_metadata_field_parser():
+    assert clean_orcid("https://orcid.org/0000-0002-1825-0097/") == "0000-0002-1825-0097"
+    assert clean_openalex_author_id("https://openalex.org/A5023888391") == "A5023888391"
+    assert clean_openalex_author_id("a5023888391") == "A5023888391"
+    assert clean_openalex_author_id("https://openalex.org/W12345") is None
+
+    assert parse_metadata_field("dc.subject") == ("dc", "subject", None)
+    assert parse_metadata_field("local.subject.sdg") == ("local", "subject", "sdg")
+    assert parse_metadata_field("none") is None
+    with pytest.raises(ConfigError):
+        parse_metadata_field("invalid_single_token")
+
+
+def test_extract_openalex_leiden_topics_unsdgs_and_metrics():
+    raw_work = {
+        "id": "https://openalex.org/W123456789",
+        "type": "article",
+        "open_access": {"oa_status": "hybrid"},
+        "fwci": 0.0,
+        "cited_by_count": 0,
+        "topics": [
+            {"display_name": "Lower Ranked Topic", "score": 0.65},
+            {"display_name": "Top Granular Leiden Topic", "score": 0.98},
+        ],
+        "sustainable_development_goals": [
+            {"id": "https://metadata.un.org/sdg/13", "display_name": "Climate action", "score": 0.75},
+            {"id": "https://openalex.org/sdgs/7", "display_name": "Affordable and clean energy", "score": 0.91},
+            {"id": "https://metadata.un.org/sdg/1", "display_name": "No poverty", "score": 0.15},
+        ],
+    }
+    assert extract_leiden_topics(raw_work) == ["Top Granular Leiden Topic", "Lower Ranked Topic"]
+    assert extract_unsdg_badges(raw_work, min_score=0.4) == [
+        "SDG 7: Affordable and Clean Energy",
+        "SDG 13: Climate Action",
+    ]
+    details = extract_openalex_work_details(raw_work, sdg_min_score=0.4)
+    assert details["openalex_id"] == "W123456789"
+    assert details["fwci"] == 0.0
+    assert details["cited_by_count"] == 0
+
+
+def test_resolve_vor_links_distinguishes_published_vor_from_missing_or_preprint():
+    closed_with_doi_and_pub = {
+        "source": "openalex",
+        "doi": "10.1016/j.example.2026.01",
+        "raw_type": "article",
+        "raw": {"primary_location": {"landing_page_url": "https://doi.org/10.1016/j.example.2026.01"}},
+    }
+    cr = {"vor_url": "https://linkinghub.elsevier.com/retrieve/pii/S0001", "raw_type": "journal-article"}
+    res1 = resolve_vor_links(closed_with_doi_and_pub, cr_data=cr)
+    assert res1["has_vor"] is True
+    assert res1["doi_uri"] == "https://doi.org/10.1016/j.example.2026.01"
+    assert res1["publisher_vor_url"] == "https://linkinghub.elsevier.com/retrieve/pii/S0001"
+
+    no_doi_with_landing = {
+        "source": "openalex",
+        "doi": None,
+        "raw_type": "book-chapter",
+        "raw": {"primary_location": {"landing_page_url": "https://press.example.org/books/ch4"}},
+    }
+    res2 = resolve_vor_links(no_doi_with_landing)
+    assert res2["has_vor"] is True
+    assert res2["doi_uri"] is None
+    assert res2["publisher_vor_url"] == "https://press.example.org/books/ch4"
+
+    no_links = {"source": "openalex", "doi": None, "raw_type": "article", "raw": {"primary_location": {}}}
+    assert resolve_vor_links(no_links)["has_vor"] is False
+
+    preprint_only = {
+        "source": "openalex",
+        "doi": "10.48550/arxiv.2601.00001",
+        "raw_type": "preprint",
+        "raw": {
+            "type": "preprint",
+            "primary_location": {
+                "landing_page_url": "https://arxiv.org/abs/2601.00001",
+                "version": "submittedVersion",
+                "source": {"type": "repository"},
+            },
+        },
+    }
+    assert resolve_vor_links(preprint_only)["has_vor"] is False

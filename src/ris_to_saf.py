@@ -28,17 +28,24 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from fedharv.api import APIClient
+from fedharv.coar_access_rights import resolve_license_uri
 from fedharv.config import ConfigError, ConfigManager
 from fedharv.export import generate_import_scripts, map_to_dublin_core, write_saf
 from fedharv.pdf import detect_department_from_pdf
 from fedharv.utils import (
     affiliation_matches_target,
+    clean_openalex_author_id,
+    clean_orcid,
     deep_get,
     determine_primary_department,
     ensure_list_of_dicts,
+    extract_openalex_work_details,
     normalize_doi,
     normalize_license_uri,
     normalize_oa_status,
+    parse_numeric_metric,
+    reconstruct_openalex_abstract,
+    resolve_vor_links,
     sanitize_filename,
 )
 
@@ -54,7 +61,10 @@ RIS_TYPE_TO_DOCTYPE = {
     "CONF": "Conference Paper",
     "CPAPER": "Conference Paper",
     "DATA": "Dataset",
-    "RPRT": "Technical Report",
+    "RPRT": "Report",
+    "THES": "Thesis",
+    "UNPB": "Preprint",
+    "COMP": "Software",
 }
 
 _RIS_TAG_RE = re.compile(r"^([A-Z0-9]{2})\s{2}-\s?(.*)$")
@@ -180,6 +190,7 @@ def ris_record_to_item(record):
 
     item = {
         "source": "ris",
+        "raw_type": ty,
         "doi": doi,
         "title": first("TI", "T1") or "Untitled",
         "date": date_str,
@@ -203,7 +214,7 @@ def ris_record_to_item(record):
 
 
 def load_harvest_report_index(report_path):
-    """Load DOI -> {Dept, OA_Status, Doc_Type} lookup from a sibling harvest_report_*.csv."""
+    """Load DOI -> harvested report metadata lookup from a sibling harvest_report_*.csv."""
     if not report_path or not os.path.isfile(report_path):
         return {}
     index = {}
@@ -212,10 +223,18 @@ def load_harvest_report_index(report_path):
             for row in csv.DictReader(f):
                 doi = normalize_doi(row.get("DOI"))
                 if doi:
+                    raw_topics = (row.get("Leiden_Topics") or "").strip()
+                    raw_sdgs = (row.get("UNSDGs") or "").strip()
                     index[doi] = {
                         "dept": (row.get("Dept") or "").strip() or None,
                         "oa_status": (row.get("OA_Status") or "").strip() or None,
                         "doctype": (row.get("Doc_Type") or "").strip() or None,
+                        "license_uri": (row.get("License_URI") or "").strip() or None,
+                        "vor_url": (row.get("VoR_URL") or "").strip() or None,
+                        "cited_by_count": parse_numeric_metric(row.get("Cited_By_Count"), as_int=True),
+                        "fwci": parse_numeric_metric(row.get("FWCI"), as_int=False),
+                        "leiden_topics": [t.strip() for t in raw_topics.split(";") if t.strip()] if raw_topics else None,
+                        "unsdgs": [s.strip() for s in raw_sdgs.split(";") if s.strip()] if raw_sdgs else None,
                     }
     except OSError as exc:
         logging.warning(f"Could not read harvest report '{report_path}': {exc}")
@@ -242,14 +261,36 @@ def _select_attachment_pdf(ris_dir, attachments):
     return None
 
 
-def _enrich_from_apis(api_client, item, enrich, affiliations, target_affil):
-    """Optionally enrich item with CrossRef & Unpaywall (using FedHarv's disk cache)."""
+def _enrich_from_apis(api_client, item, enrich, affiliations, target_affil, sdg_min_score=0.4):
+    """Optionally enrich item with OpenAlex, CrossRef & Unpaywall (using FedHarv's disk cache)."""
     doi = item.get("doi")
     if not doi:
-        return [], affiliations
+        return [], [], affiliations
 
+    oa_work = api_client.fetch_openalex_work(doi) or {}
     cr = api_client.fetch_crossref_data(doi) or {}
     upw = api_client.fetch_unpaywall_data(doi) or {}
+
+    if oa_work:
+        item["openalex_raw"] = oa_work
+        details = extract_openalex_work_details(oa_work, sdg_min_score=sdg_min_score)
+        if details["raw_type"]:
+            item["raw_type"] = details["raw_type"]
+            item["source"] = "openalex"
+        if details["raw_oa_status"] and not item.get("oa_status"):
+            item["oa_status"] = normalize_oa_status(details["raw_oa_status"], doi)
+        if details["fwci"] is not None:
+            item["fwci"] = details["fwci"]
+        if details["cited_by_count"] is not None:
+            item["cited_by_count"] = details["cited_by_count"]
+        if details["leiden_topics"]:
+            item["leiden_topics"] = details["leiden_topics"]
+        if details["unsdgs"]:
+            item["unsdgs"] = details["unsdgs"]
+        if not enrich.get("abstract"):
+            oa_abs = reconstruct_openalex_abstract(oa_work.get("abstract_inverted_index"))
+            if oa_abs:
+                enrich["abstract"] = oa_abs
 
     if cr.get("publisher") and not item.get("publisher"):
         item["publisher"] = cr["publisher"]
@@ -257,32 +298,74 @@ def _enrich_from_apis(api_client, item, enrich, affiliations, target_affil):
         enrich["publisher"] = cr["publisher"]
     if cr.get("funders"):
         enrich["funders"] = cr["funders"]
+    if not enrich.get("abstract") and cr.get("abstract"):
+        enrich["abstract"] = cr["abstract"]
+    if item.get("cited_by_count") is None and cr.get("cited_by_count") is not None:
+        item["cited_by_count"] = cr["cited_by_count"]
 
     upw_status = upw.get("oa_status")
     if upw_status:
         item["oa_status"] = normalize_oa_status(upw_status, doi)
 
-    lic = deep_get(upw, ["best_oa_location", "license"]) or cr.get("license")
-    if isinstance(lic, str) and lic:
-        enrich["license"] = lic if lic.startswith("http") else normalize_license_uri(lic)
+    vor_info = resolve_vor_links(item, cr_data=cr, upw_data=upw)
+    if vor_info["publisher_vor_url"]:
+        enrich["vor_url"] = vor_info["publisher_vor_url"]
+
+    lic_candidates = [
+        deep_get(upw, ["best_oa_location", "license"]),
+        deep_get(oa_work, ["best_oa_location", "license"]),
+        deep_get(oa_work, ["best_oa_location", "license_id"]),
+        deep_get(oa_work, ["primary_location", "license"]),
+        deep_get(oa_work, ["primary_location", "license_id"]),
+        cr.get("license"),
+    ]
+    for cand in lic_candidates:
+        if isinstance(cand, str) and cand.strip():
+            resolved_lic = resolve_license_uri(cand)
+            if resolved_lic:
+                enrich["license"] = resolved_lic
+                break
+            if cand.strip().lower().startswith(("http://", "https://")):
+                enrich["license"] = normalize_license_uri(cand.strip())
+                break
 
     merged_affs = list(affiliations)
+    if oa_work:
+        for ship in ensure_list_of_dicts(oa_work.get("authorships")):
+            for inst in ensure_list_of_dicts(ship.get("institutions")):
+                disp = inst.get("display_name")
+                if disp and disp not in merged_affs:
+                    merged_affs.append(disp)
+            for raw_aff in (ship.get("raw_affiliation_strings") or []):
+                if isinstance(raw_aff, str) and raw_aff.strip() and raw_aff.strip() not in merged_affs:
+                    merged_affs.append(raw_aff.strip())
     for aff in cr.get("affiliations") or []:
         if aff and aff not in merged_affs:
             merged_affs.append(aff)
 
     orcids = []
+    openalex_ids = []
+    if oa_work:
+        for ship in ensure_list_of_dicts(oa_work.get("authorships")):
+            inst_names = [i["display_name"] for i in ensure_list_of_dicts(ship.get("institutions")) if i.get("display_name")]
+            raw_affs = [s for s in (ship.get("raw_affiliation_strings") or []) if isinstance(s, str)]
+            if affiliation_matches_target(inst_names + raw_affs, target_affil):
+                clean_oid = clean_orcid(deep_get(ship, ["author", "orcid"]))
+                if clean_oid and clean_oid not in orcids:
+                    orcids.append(clean_oid)
+                clean_oa = clean_openalex_author_id(deep_get(ship, ["author", "id"]))
+                if clean_oa and clean_oa not in openalex_ids:
+                    openalex_ids.append(clean_oa)
+
     if cr.get("raw_message"):
         for auth in ensure_list_of_dicts(deep_get(cr, ["raw_message", "author"])):
             aff_names = [a["name"] for a in ensure_list_of_dicts(auth.get("affiliation")) if a.get("name")]
             if affiliation_matches_target(aff_names, target_affil):
-                raw_orcid = auth.get("ORCID")
-                if raw_orcid:
-                    clean_oid = re.sub(r"^https?://orcid\.org/", "", str(raw_orcid).strip(), flags=re.IGNORECASE)
-                    if clean_oid and clean_oid not in orcids:
-                        orcids.append(clean_oid)
+                clean_oid = clean_orcid(auth.get("ORCID"))
+                if clean_oid and clean_oid not in orcids:
+                    orcids.append(clean_oid)
 
-    return orcids, merged_affs
+    return orcids, openalex_ids, merged_affs
 
 
 def build_saf_from_ris(
@@ -319,19 +402,37 @@ def build_saf_from_ris(
             item, enrich, ris_affs, attachments = ris_record_to_item(record)
             doi = item.get("doi")
 
-            # Merge sibling harvest_report_*.csv metadata (OA_Status, Dept, Doc_Type) when available.
+            # Merge sibling harvest_report_*.csv metadata when available.
             report_meta = report_index.get(doi) if doi else None
             if report_meta:
                 if report_meta.get("oa_status"):
                     item["oa_status"] = report_meta["oa_status"]
                 if report_meta.get("doctype") and not record.get("TY"):
                     item["doctype"] = report_meta["doctype"]
+                if report_meta.get("license_uri") and not enrich.get("license"):
+                    enrich["license"] = report_meta["license_uri"]
+                if report_meta.get("vor_url") and not enrich.get("vor_url"):
+                    enrich["vor_url"] = report_meta["vor_url"]
+                if report_meta.get("cited_by_count") is not None:
+                    item["cited_by_count"] = report_meta["cited_by_count"]
+                if report_meta.get("fwci") is not None:
+                    item["fwci"] = report_meta["fwci"]
+                if report_meta.get("leiden_topics"):
+                    item["leiden_topics"] = report_meta["leiden_topics"]
+                if report_meta.get("unsdgs"):
+                    item["unsdgs"] = report_meta["unsdgs"]
 
             paper_orcids = []
+            paper_openalex_ids = []
             all_affs = list(ris_affs)
             if api_client is not None:
-                paper_orcids, all_affs = _enrich_from_apis(
-                    api_client, item, enrich, all_affs, config.TARGET_AFFIL
+                paper_orcids, paper_openalex_ids, all_affs = _enrich_from_apis(
+                    api_client,
+                    item,
+                    enrich,
+                    all_affs,
+                    config.TARGET_AFFIL,
+                    sdg_min_score=getattr(config, "SDG_MIN_SCORE", 0.4),
                 )
 
             # Resolve department from target-institution affiliations, sibling report, or attached PDF.
@@ -343,6 +444,8 @@ def build_saf_from_ris(
                 dept = sanitize_filename(report_meta["dept"])
 
             pdf_source = _select_attachment_pdf(ris_dir, attachments)
+            if not pdf_source and item.get("oa_status") in ("Closed", "Bronze", "Unknown"):
+                item["is_metadata_only"] = True
             if pdf_source and dept == default_dept:
                 pdf_dept, pdf_affs = detect_department_from_pdf(
                     pdf_source, config.UNIT_MAP, config.TARGET_AFFIL, sorted_keys=sorted_unit_keys
@@ -360,7 +463,15 @@ def build_saf_from_ris(
                 item_dir = os.path.join(output_dir, dept, f"item_{str(idx).zfill(3)}")
             os.makedirs(item_dir, exist_ok=True)
 
-            md = map_to_dublin_core(item, enrich, all_affs, paper_orcids)
+            md = map_to_dublin_core(
+                item,
+                enrich,
+                all_affs,
+                paper_orcids,
+                paper_openalex_ids=paper_openalex_ids,
+                metadata_fields=getattr(config, "METADATA_FIELDS", None),
+                sdg_articles_only=getattr(config, "SDG_ARTICLES_ONLY", False),
+            )
 
             if pdf_source:
                 shutil.copy2(pdf_source, os.path.join(item_dir, "article.pdf"))

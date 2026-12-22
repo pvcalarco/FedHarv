@@ -25,12 +25,16 @@ from .config import (
 from .utils import (
     affiliation_matches_target,
     cached_api_call,
+    clean_openalex_author_id,
+    clean_orcid,
     deep_get,
     encode_doi_for_url,
     ensure_list_of_dicts,
+    extract_openalex_work_details,
     normalize_doctype,
     normalize_doi,
     normalize_oa_status,
+    parse_numeric_metric,
     reconstruct_openalex_abstract,
     safe_call,
     safe_json_dict,
@@ -191,6 +195,8 @@ def parse_crossref_message(message):
         None,
     )
 
+    vor_url = deep_get(message, ["resource", "primary", "URL"]) or message.get("URL")
+
     return {
         "publisher": message.get("publisher"),
         "license": license_url,
@@ -198,6 +204,10 @@ def parse_crossref_message(message):
         "funders": funders,
         "authors": authors,
         "crossref_pdf": crossref_pdf,
+        "vor_url": vor_url,
+        "abstract": message.get("abstract"),
+        "raw_type": message.get("type"),
+        "cited_by_count": parse_numeric_metric(message.get("is-referenced-by-count"), as_int=True),
         "raw_message": message,
     }
 
@@ -350,6 +360,24 @@ class APIClient:
             params["api_key"] = self.config.OPENALEX_KEY
         return params
 
+    @safe_call(default={}, log_errors=True)
+    @cached_api_call("openalex_work")
+    def fetch_openalex_work(self, doi):
+        clean_doi = normalize_doi(doi)
+        if not clean_doi:
+            return {}
+        url = f"{OPENALEX_WORKS_URL}/https://doi.org/{encode_doi_for_url(clean_doi)}"
+        r = rate_limited_get(
+            url,
+            session=self.SESSION,
+            params=self._openalex_auth_params(),
+            headers=self.HEADERS,
+            timeout=30,
+        )
+        if r.status_code == 200:
+            return safe_json_dict(r.json())
+        return {}
+
     def harvest_openalex(self, start_date, end_date, target_affil, stats_callback=None):
         oa_filter = (
             f"from_publication_date:{start_date},"
@@ -378,10 +406,17 @@ class APIClient:
         else:
             filter_val = f"institutions.display_name:{target_affil},{oa_filter}"
 
-        filter_val += ",is_oa:true,type:article|review|book|book-chapter|conference-paper|report|dataset|preprint|letter|standard"
+        if not getattr(self.config, "INCLUDE_CLOSED_ACCESS", True):
+            filter_val += ",is_oa:true"
+        filter_val += (
+            ",type:article|review|book|book-chapter|book-review|"
+            "conference-paper|data-paper|dataset|editorial|letter|peer-review|"
+            "preprint|report|software|software-paper|standard"
+        )
         params = {"filter": filter_val, "per-page": 100, "cursor": "*", **self._openalex_auth_params()}
         logging.info(f"OpenAlex Filter: {filter_val}")
 
+        sdg_min_score = getattr(self.config, "SDG_MIN_SCORE", 0.4)
         results = []
         while True:
             try:
@@ -400,7 +435,8 @@ class APIClient:
                     if stats_callback:
                         stats_callback("openalex_raw_total", 1)
                     doi = normalize_doi(item.get("doi"))
-                    raw_status = deep_get(item, ["open_access", "oa_status"])
+                    oa_details = extract_openalex_work_details(item, sdg_min_score=sdg_min_score)
+                    raw_status = oa_details["raw_oa_status"]
                     oa_status = normalize_oa_status(raw_status, doi)
                     if oa_status in ("Gold", "Hybrid", "Diamond") and stats_callback:
                         stats_callback("openalex_oa_kept", 1)
@@ -408,24 +444,33 @@ class APIClient:
                     bib = item.get("biblio") or {}
                     first_page = bib.get("first_page")
                     last_page = bib.get("last_page")
-                    pgs = f"{first_page}-{last_page}" if (first_page and last_page) else first_page
+                    pgs = (
+                        f"{first_page}-{last_page}"
+                        if (first_page and last_page and str(first_page) != str(last_page))
+                        else first_page
+                    )
 
                     norm_authors = [
                         {
                             "name": deep_get(s, ["author", "display_name"]),
-                            "orcid": deep_get(s, ["author", "orcid"]),
+                            "orcid": clean_orcid(deep_get(s, ["author", "orcid"])),
+                            "openalex_id": clean_openalex_author_id(deep_get(s, ["author", "id"])),
                         }
                         for s in ensure_list_of_dicts(item.get("authorships"))
                     ]
 
                     results.append({
                         "source": "openalex",
+                        "openalex_id": oa_details["openalex_id"],
                         "doi": doi,
                         "title": item.get("display_name") or "Untitled",
                         "date": item.get("publication_date"),
                         "journal": deep_get(item, ["primary_location", "source", "display_name"]),
                         "publisher": deep_get(item, ["primary_location", "source", "host_organization_name"]),
                         "oa_status": oa_status,
+                        "raw_oa_status": raw_status,
+                        "raw_type": oa_details["raw_type"],
+                        "landing_page_url": deep_get(item, ["primary_location", "landing_page_url"]),
                         "pdf_url": deep_get(item, ["best_oa_location", "pdf_url"]),
                         "norm_authors": norm_authors,
                         "raw": item,
@@ -435,6 +480,10 @@ class APIClient:
                         "issn": deep_get(item, ["primary_location", "source", "issn_l"]),
                         "doctype": normalize_doctype(item.get("type")),
                         "openalex_abstract": reconstruct_openalex_abstract(item.get("abstract_inverted_index")),
+                        "fwci": oa_details["fwci"],
+                        "cited_by_count": oa_details["cited_by_count"],
+                        "leiden_topics": oa_details["leiden_topics"],
+                        "unsdgs": oa_details["unsdgs"],
                     })
 
                 cursor = deep_get(data, ["meta", "next_cursor"])
@@ -511,7 +560,11 @@ class APIClient:
                         for auth in raw_authors:
                             name = f"{auth.get('given', '')} {auth.get('family', '')}".strip()
                             if name:
-                                norm_authors.append({"name": name, "orcid": auth.get("ORCID")})
+                                norm_authors.append({
+                                    "name": name,
+                                    "orcid": clean_orcid(auth.get("ORCID")),
+                                    "openalex_id": None,
+                                })
 
                         date_candidates = [
                             item.get("published-online"),
@@ -581,6 +634,8 @@ class APIClient:
                             "journal": journal,
                             "publisher": item.get("publisher"),
                             "oa_status": "Unknown",
+                            "raw_type": item.get("type"),
+                            "landing_page_url": deep_get(item, ["resource", "primary", "URL"]) or item.get("URL"),
                             "pdf_url": None,
                             "norm_authors": norm_authors,
                             "raw": item,
@@ -589,6 +644,7 @@ class APIClient:
                             "pages": item.get("page"),
                             "issn": issn,
                             "doctype": normalize_doctype(item.get("type")),
+                            "cited_by_count": parse_numeric_metric(item.get("is-referenced-by-count"), as_int=True),
                         })
                     except Exception as item_err:
                         logging.debug(f"Crossref: Error parsing item {item.get('DOI', 'unknown')}: {item_err}")
