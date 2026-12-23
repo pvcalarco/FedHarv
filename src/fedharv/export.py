@@ -247,8 +247,8 @@ def write_saf(metadata, item_dir, bitstream_file):
         tree = ET.ElementTree(root)
         tree.write(os.path.join(item_dir, fname), encoding="utf-8", xml_declaration=True)
 
-    if bitstream_file:
-        with open(os.path.join(item_dir, "contents"), "w", encoding="utf-8") as f:
+    with open(os.path.join(item_dir, "contents"), "w", encoding="utf-8") as f:
+        if bitstream_file:
             f.write(bitstream_file)
 
 

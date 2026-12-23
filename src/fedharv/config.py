@@ -13,6 +13,7 @@ __version__ = "1.2.0"
 # API URL Constants
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
 OPENALEX_INST_URL = "https://api.openalex.org/institutions"
+OPENALEX_AUTHORS_URL = "https://api.openalex.org/authors"
 UNPAYWALL_API = "https://api.unpaywall.org/v2/"
 CROSSREF_API_URL = "https://api.crossref.org/works"
 DATACITE_API_URL = "https://api.datacite.org/dois/"
@@ -399,6 +400,9 @@ class ConfigManager:
             self.DSPACE_BIN = self._get_optional("DSpace", "BinPath", default="/dspace/bin/dspace")
             self.DEFAULT_COLLECTION_HANDLE = self._get_optional(
                 "DSpace", "DefaultCollectionHandle", default="123456789/0"
+            )
+            self.PERSON_COLLECTION_HANDLE = self._get_optional(
+                "DSpace", "PersonCollectionHandle", default=""
             )
             self.AUTHOR_REGISTRY_FILE = self._get_optional(
                 "General",

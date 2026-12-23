@@ -89,6 +89,7 @@ FedHarv/
 ├── src/
 │   ├── run_harvester.py              # Entrypoint script
 │   ├── config.example.FedHarv.ini    # Config template
+│   ├── faculty_to_dspace_persons.py  # DSpace 10 Person entity SAF & Batch CSV builder
 │   ├── process_zotero_pdfs.py        # Zotero RIS PDF merger
 │   ├── process_zotero_rdf_to_folders.py # Zotero RDF PDF mover
 │   ├── ris_to_saf.py                 # RIS-to-DSpace SAF converter
@@ -285,6 +286,21 @@ from fedharv import HarvesterEngine
 
 harvester = HarvesterEngine(config_path="src/config.ini")
 harvester.run()
+```
+
+### Populate DSpace 10 `Person` Configurable Entities from Faculty CSV
+
+Generate DSpace 10 `Person` entity SAF packages, SAF ZIP archives, `import_persons.sh`, a DSpace Batch Metadata Import CSV (`dspace_person_entities_import.csv`), and an ORCID validation report (`person_validation_warnings.csv`):
+
+```bash
+# Export all faculty (looks up OpenAlex Author IDs, recovers verified current UWindsor ORCIDs, and links OrgUnit UUIDs by default)
+python src/faculty_to_dspace_persons.py --csv data/faculty_directory.csv --orgunits data/dspace_orgunits.csv --overwrite
+
+# Export only faculty with verified ORCIDs into a single flat Person collection
+python src/faculty_to_dspace_persons.py --csv data/faculty_directory.csv --orcid-only --flat --collection 123456789/50
+
+# Offline mode (skip OpenAlex /authors lookup and use only local CSV identifiers)
+python src/faculty_to_dspace_persons.py --csv data/faculty_directory.csv --no-openalex --overwrite
 ```
 
 ---

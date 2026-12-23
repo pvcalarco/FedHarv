@@ -7,6 +7,7 @@ import sys
 import zipfile
 
 from fedharv.config import ConfigError, ConfigManager
+from fedharv.utils import sanitize_filename
 
 
 def load_output_dir(config_path=None):
@@ -33,8 +34,12 @@ def zip_saf_packages(output_dir):
         dirs[:] = [d for d in dirs if not d.startswith("item_")]
 
         rel_path = os.path.relpath(root, output_dir)
-        parts = rel_path.split(os.sep)
-        zip_filename = f"{'_'.join(parts)}.zip"
+        if rel_path == ".":
+            base_label = sanitize_filename(os.path.basename(os.path.abspath(output_dir))) or "SAF_Archive"
+            zip_filename = f"{base_label}.zip"
+        else:
+            parts = rel_path.split(os.sep)
+            zip_filename = f"{'_'.join(parts)}.zip"
         zip_path = os.path.join(packages_dir, zip_filename)
 
         print(f"Creating SAF ZIP for: {rel_path} -> {zip_filename}")

@@ -242,3 +242,33 @@ def test_parse_retry_after_handles_numeric_and_http_date():
     # Past HTTP-date clamps to minimum 0.5s rather than raising
     assert api_module._parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 5) == 0.5
     assert api_module._parse_retry_after("not-a-date", 5) == 5
+
+
+def test_session_adapter_disables_unbounded_urllib3_retry_after_and_fast_exits_daily_quota(tmp_path, monkeypatch):
+    client = _new_client(tmp_path)
+    https_adapter = client.SESSION.get_adapter("https://api.openalex.org")
+    assert https_adapter.max_retries.respect_retry_after_header is False
+
+    slept = []
+    monkeypatch.setattr(api_module.time, "sleep", lambda s: slept.append(s))
+    quota_429 = FakeResponse(
+        429,
+        payload={"error": "Rate limit exceeded"},
+        headers={
+            "Retry-After": "614",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "614",
+        },
+    )
+    calls = []
+
+    def _fake_get(url, **_kw):
+        calls.append(url)
+        return quota_429
+
+    monkeypatch.setattr(client.SESSION, "get", _fake_get)
+    resp = api_module.rate_limited_get("https://api.openalex.org/authors", session=client.SESSION)
+    assert resp.status_code == 429
+    assert len(calls) == 1
+    assert slept == []
+

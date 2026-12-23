@@ -446,7 +446,7 @@ def test_process_items_routes_closed_and_bronze_with_vor_to_metadata_only_and_sk
     item1_dir = out_dir / "Metadata_Only" / "Example_University" / "item_001"
     assert item0_dir.exists()
     assert item1_dir.exists()
-    assert not (item0_dir / "contents").exists()
+    assert (item0_dir / "contents").read_text(encoding="utf-8") == ""
     assert "VoR: https://www.sciencedirect.com/science/article/pii/S999" in (item0_dir / "link.txt").read_text(encoding="utf-8")
     assert (item1_dir / "link.txt").read_text(encoding="utf-8").strip() == "VoR: https://press.example.org/chapter/12"
 

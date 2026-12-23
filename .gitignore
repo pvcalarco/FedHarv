@@ -19,4 +19,7 @@ src/config.ini
 Output/
 Output-*/
 FedHarv_Output/
+Person_Entities_Output/
+Person_Entities_*/
+data/*.csv
 learned_patterns.json

@@ -16,6 +16,7 @@ from .config import (
     CROSSREF_API_URL,
     DATACITE_API_URL,
     DOAJ_SEARCH_URL,
+    OPENALEX_AUTHORS_URL,
     OPENALEX_INST_URL,
     OPENALEX_WORKS_URL,
     RATE_LIMIT_PERIOD,
@@ -118,6 +119,18 @@ def rate_limited_get(url, session=None, params=None, headers=None, timeout=30, m
             continue
 
         if response.status_code == 429:
+            reset_raw = response.headers.get("X-RateLimit-Reset")
+            rem_raw = response.headers.get("X-RateLimit-Remaining")
+            try:
+                reset_sec = float(reset_raw) if reset_raw is not None else 0.0
+            except (TypeError, ValueError):
+                reset_sec = 0.0
+            if rem_raw == "0" and reset_sec > 60.0:
+                logging.warning(
+                    f"Daily API quota exhausted for {url} (resets in {int(reset_sec)}s; "
+                    "configure OpenAlexKey in config.ini / .env for higher daily quota)."
+                )
+                return response
             if attempt + 1 >= max_tries:
                 return response
             delay = _parse_retry_after(
@@ -236,6 +249,7 @@ class APIClient:
     def __init__(self, config):
         self.config = config
         self.cache_dir = config.CACHE_DIR
+        self.openalex_quota_exhausted = False
         self.setup_session()
 
     def setup_session(self):
@@ -247,6 +261,7 @@ class APIClient:
             backoff_factor=1,
             status_forcelist=[500, 502, 503, 504],
             allowed_methods=["HEAD", "GET", "OPTIONS"],
+            respect_retry_after_header=False,
         )
         adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=30, pool_maxsize=30)
         self.SESSION = requests.Session()
@@ -377,6 +392,264 @@ class APIClient:
         if r.status_code == 200:
             return safe_json_dict(r.json())
         return {}
+
+    @safe_call(default=None, log_errors=True)
+    @cached_api_call("openalex_inst")
+    def lookup_openalex_institution_id(self, target_affil):
+        if not target_affil:
+            return None
+        inst_params = {"search": target_affil, **self._openalex_auth_params()}
+        r = rate_limited_get(OPENALEX_INST_URL, session=self.SESSION, params=inst_params, headers=self.HEADERS)
+        if r.status_code == 200:
+            data = safe_json_dict(r.json())
+            results_list = ensure_list_of_dicts(data.get("results"))
+            if results_list and results_list[0].get("id"):
+                return results_list[0]["id"].split("/")[-1]
+        return None
+
+    @safe_call(default={}, log_errors=True)
+    @cached_api_call("openalex_author_orcid")
+    def fetch_openalex_author_by_orcid(self, orcid):
+        clean_oid = clean_orcid(orcid)
+        if not clean_oid:
+            return {}
+        url = f"{OPENALEX_AUTHORS_URL}/https://orcid.org/{clean_oid}"
+        params = {
+            "select": "id,orcid,display_name,display_name_alternatives,works_count,last_known_institutions,affiliations",
+            **self._openalex_auth_params(),
+        }
+        r = rate_limited_get(
+            url,
+            session=self.SESSION,
+            params=params,
+            headers=self.HEADERS,
+            timeout=20,
+        )
+        if r.status_code == 200:
+            return safe_json_dict(r.json())
+        return {}
+
+    def fetch_openalex_authors_by_orcids(self, orcids, batch_size=40):
+        """
+        Batch-fetch OpenAlex Author objects for a list of bare ORCIDs using
+        OpenAlex's pipe-delimited `filter=orcid:a|b|...` query, with per-ORCID caching.
+
+        Returns a dict mapping normalized uppercase ORCID -> best OpenAlex Author dict.
+        """
+        from .utils import load_from_cache, save_to_cache
+
+        resolved = {}
+        missing = []
+        for raw_oid in orcids or []:
+            oid = clean_orcid(raw_oid)
+            if not oid:
+                continue
+            oid_upper = oid.upper()
+            if oid_upper in resolved:
+                continue
+            cached = load_from_cache("openalex_author_orcid", oid_upper, self.cache_dir) if self.cache_dir else None
+            if isinstance(cached, dict) and cached:
+                resolved[oid_upper] = cached
+            elif cached == {}:
+                # Cached negative lookup
+                pass
+            else:
+                missing.append(oid_upper)
+
+        for start in range(0, len(missing), batch_size):
+            chunk = missing[start:start + batch_size]
+            params = {
+                "filter": f"orcid:{'|'.join(chunk)}",
+                "per-page": 200,
+                "select": "id,orcid,display_name,display_name_alternatives,works_count,last_known_institutions,affiliations",
+                **self._openalex_auth_params(),
+            }
+            try:
+                r = rate_limited_get(
+                    OPENALEX_AUTHORS_URL,
+                    session=self.SESSION,
+                    params=params,
+                    headers=self.HEADERS,
+                    timeout=30,
+                )
+                if r.status_code != 200:
+                    logging.warning(f"OpenAlex batch ORCID lookup returned HTTP {r.status_code}")
+                    continue
+                found_in_chunk = {}
+                for author_obj in ensure_list_of_dicts(safe_json_dict(r.json()).get("results")):
+                    cand_oid = (clean_orcid(author_obj.get("orcid")) or "").upper()
+                    if not cand_oid:
+                        continue
+                    prev = found_in_chunk.get(cand_oid)
+                    if prev is None or (author_obj.get("works_count") or 0) > (prev.get("works_count") or 0):
+                        found_in_chunk[cand_oid] = author_obj
+
+                for oid_upper in chunk:
+                    best = found_in_chunk.get(oid_upper, {})
+                    if best:
+                        resolved[oid_upper] = best
+                    if self.cache_dir:
+                        save_to_cache("openalex_author_orcid", oid_upper, best, self.cache_dir)
+            except Exception as exc:
+                logging.warning(f"OpenAlex batch ORCID lookup failed for chunk starting {chunk[0]}: {exc}")
+
+        return resolved
+
+    def _check_openalex_quota_headers(self, response):
+        if response is None:
+            return
+        if response.status_code == 429 or response.headers.get("X-RateLimit-Remaining") == "0":
+            try:
+                reset_sec = float(response.headers.get("X-RateLimit-Reset") or 0)
+            except (TypeError, ValueError):
+                reset_sec = 0.0
+            if reset_sec > 60.0 or response.status_code == 429:
+                if not self.openalex_quota_exhausted:
+                    logging.warning(
+                        f"OpenAlex daily free quota reached (resets in ~{int(reset_sec)}s). "
+                        "Using cached OpenAlex author records; set OpenAlexKey in config.ini for $1/day quota."
+                    )
+                self.openalex_quota_exhausted = True
+
+    def fetch_openalex_institution_authors(self, inst_id, max_pages=50):
+        """
+        Bulk-fetch and disk-cache up to `max_pages * 200` (10,000) current authors for `inst_id`
+        via `filter=last_known_institutions.id:<inst_id>&per-page=200&page=N` (200 authors per API credit).
+        Resumes incrementally across runs if daily free quota is reached mid-download.
+        """
+        import json as _json
+        import os as _os
+
+        if not inst_id:
+            return []
+        clean_inst = str(inst_id).strip().split("/")[-1]
+        cache_path = (
+            _os.path.join(self.cache_dir, f"openalex_inst_authors_{clean_inst}.json")
+            if self.cache_dir
+            else None
+        )
+
+        authors = []
+        complete = False
+        next_page = 1
+
+        if cache_path and _os.path.isfile(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as cf:
+                    payload = _json.load(cf)
+                if isinstance(payload, list):
+                    authors = ensure_list_of_dicts(payload)
+                    next_page = (len(authors) // 200) + 1
+                    complete = len(authors) > 0 and (len(authors) % 200 != 0)
+                elif isinstance(payload, dict):
+                    authors = ensure_list_of_dicts(payload.get("authors"))
+                    complete = bool(payload.get("complete"))
+                    next_page = int(payload.get("next_page") or ((len(authors) // 200) + 1))
+            except Exception as exc:
+                logging.debug(f"Could not read bulk author cache {cache_path}: {exc}")
+
+        if complete or self.openalex_quota_exhausted or next_page > max_pages:
+            return authors
+
+        seen_ids = {a.get("id") for a in authors if a.get("id")}
+        updated = False
+
+        for page in range(next_page, max_pages + 1):
+            if self.openalex_quota_exhausted:
+                break
+            params = {
+                "filter": f"last_known_institutions.id:{clean_inst}",
+                "per-page": 200,
+                "page": page,
+                "select": "id,orcid,display_name,display_name_alternatives,works_count,last_known_institutions,affiliations",
+                **self._openalex_auth_params(),
+            }
+            try:
+                r = rate_limited_get(
+                    OPENALEX_AUTHORS_URL,
+                    session=self.SESSION,
+                    params=params,
+                    headers=self.HEADERS,
+                    timeout=30,
+                )
+                self._check_openalex_quota_headers(r)
+                if r.status_code != 200:
+                    break
+                batch = ensure_list_of_dicts(safe_json_dict(r.json()).get("results"))
+                if not batch:
+                    complete = True
+                    updated = True
+                    break
+                for a in batch:
+                    aid = a.get("id")
+                    if aid and aid not in seen_ids:
+                        seen_ids.add(aid)
+                        authors.append(a)
+                next_page = page + 1
+                updated = True
+                if len(batch) < 200:
+                    complete = True
+                    break
+            except Exception as exc:
+                logging.warning(f"OpenAlex bulk institution author fetch stopped at page {page}: {exc}")
+                break
+
+        if updated and cache_path:
+            try:
+                _os.makedirs(self.cache_dir, exist_ok=True)
+                with open(cache_path, "w", encoding="utf-8") as cf:
+                    _json.dump({"complete": complete, "next_page": next_page, "authors": authors}, cf)
+            except OSError as exc:
+                logging.debug(f"Could not save bulk author cache {cache_path}: {exc}")
+
+        return authors
+
+    @safe_call(default=[], log_errors=True)
+    def search_openalex_authors(self, query_key):
+        """
+        Search OpenAlex /authors using a 'name|inst_id' cache key, skipping network calls
+        without caching empty results when the daily OpenAlex quota is temporarily exhausted.
+        """
+        from .utils import load_from_cache, save_to_cache
+
+        if not query_key:
+            return []
+        if self.cache_dir:
+            cached = load_from_cache("openalex_author_search", query_key, self.cache_dir)
+            if cached is not None:
+                return cached
+        if self.openalex_quota_exhausted:
+            return []
+
+        if "|" in str(query_key):
+            full_name, inst_id = str(query_key).split("|", 1)
+        else:
+            full_name, inst_id = str(query_key), ""
+        full_name = full_name.strip()
+        if not full_name:
+            return []
+        params = {
+            "search": full_name,
+            "per-page": 15,
+            "select": "id,orcid,display_name,display_name_alternatives,works_count,last_known_institutions,affiliations",
+            **self._openalex_auth_params(),
+        }
+        if inst_id.strip():
+            params["filter"] = f"affiliations.institution.id:{inst_id.strip()}"
+        r = rate_limited_get(
+            OPENALEX_AUTHORS_URL,
+            session=self.SESSION,
+            params=params,
+            headers=self.HEADERS,
+            timeout=20,
+        )
+        self._check_openalex_quota_headers(r)
+        if r.status_code == 200:
+            results = ensure_list_of_dicts(safe_json_dict(r.json()).get("results"))
+            if self.cache_dir:
+                save_to_cache("openalex_author_search", query_key, results, self.cache_dir)
+            return results
+        return []
 
     def harvest_openalex(self, start_date, end_date, target_affil, stats_callback=None):
         oa_filter = (

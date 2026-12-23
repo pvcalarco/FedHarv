@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OpenAlex single-work DOI enrichment (`APIClient.fetch_openalex_work`) to backfill author PIDs, FWCI, citation counts, Leiden topics, and UNSDGs for CrossRef-discovered and `ris_to_saf.py --enrich` records.
 - Configurable `[Metadata]` section in `config.ini` allowing DSpace SAF target fields, `SdgMinScore`, and `SdgArticlesOnly` to be customized or disabled without code changes.
 - Metadata-only harvesting for Closed, Bronze, and Unknown-OA publications that have a Version of Record (VoR) link (`[Search] IncludeClosedAccess = yes`), routing packages into `Metadata_Only/` with COAR `metadata only access`, writing DOI and direct publisher VoR links to `dc.identifier.uri` and `dc.relation.uri` (`[Metadata] VersionOfRecordField`) plus `VoR_URL` in CSV reports, and excluding them from `citations.ris`.
+- DSpace 10 `Person` Configurable Entity builder (`src/faculty_to_dspace_persons.py`) that ingests a faculty directory CSV (and optional DSpace `OrgUnit` export CSV via `--orgunits`), validates ORCIDs against ISO/IEC 7064 MOD 11-2 checksums, quarantines malformed/duplicate ORCIDs into `person_validation_warnings.csv`, looks up OpenAlex Author IDs (`person.identifier.openalex`) via batch ORCID and institution-scoped queries by default, recovers missing ORCIDs after verifying current institutional affiliation, writes SAF `relationships` files (`relation.isOrgUnitOfPerson <UUID>`), and outputs SAF packages, ZIP archives, `import_persons.sh`, and a DSpace Batch Metadata Import CSV (`id=+`).
 
 ### Fixed
+- Wrote empty 0-byte `contents` manifest files for metadata-only SAF item directories so DSpace `dspace import` never rejects bitstream-less SAF packages.
+- Added `"mechanical, automotive"` and `"schulich"` unit mapping rules so `"Mechanical, Automotive & Materials Engineering"` routes to `Faculty_of_Engineering_Mechanical_Automotive_Materials` rather than tying on length with `"automotive"`.
+- Fixed `zip_saf_packages()` archive naming for flat SAF directories (`SAF.zip` instead of `..zip`).
 - Added `"closed"` and `"unknown"` to `OA_STATUS_MAPPINGS` so `normalize_oa_status("closed")` no longer falls back to `"Open Access"`.
 - Synced `requirements.txt` with `pyproject.toml` (adding `pypdf>=4.0.0` for container builds and removing unused `backoff`/`ratelimit` dependencies).
 - Hardened `src/process_zotero_rdf_to_folders.py` against attachment path traversal and replaced its hardcoded output directory with `--config` / `--base-dir` CLI options.
